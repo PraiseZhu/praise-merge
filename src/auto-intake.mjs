@@ -45,12 +45,13 @@ export async function toLabelActorVerdict({ facts, label, actors }) {
   }
   if (!latest) return { ok: false, reason: `auto_intake_label_actor: 没找到标签 ${label} 的 labeled 事件`, readFailed: false }
   if (!actors.includes(latest.login)) return { ok: false, reason: `auto_intake_label_actor: 标签 ${label} 最近一次由 ${latest.login} 挂上，期望 ${actors.join(' 或 ')}`, readFailed: false }
-  return { ok: true }
+  return { ok: true, at: latest.at }
 }
 
 // 已有条目时还接不接：未完成的、已合并或已关闭的不接；过期的接；被移出队列、被拒、依赖失败的只在 head 变了时接
 function toIntakeVerdict(prev, head) {
   if (!prev) return true
+  if (prev.mergeBlocked?.head === head) return false
   if (!FINAL_STATUSES.has(prev.status)) return false
   if (prev.status === 'merged' || prev.status === 'closed') return false
   if (prev.status === 'expired') return true

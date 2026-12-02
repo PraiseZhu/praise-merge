@@ -80,7 +80,9 @@ export function toPolicy(raw) {
     if (typeof mivoCiWorkflow !== 'string' || !/^[\w.-]+\.ya?ml$/.test(mivoCiWorkflow) || (entry.lane !== 'mivo' && entry.mivo_ci_workflow !== undefined)) throw new Error(`${name}.mivo_ci_workflow 仅用于 mivo 车道，应为 workflow 文件名`)
     const autoIntake = entry.auto_intake === undefined ? null : toAutoIntake(name, entry, mivoIntegration)
     const parsed = { name, lane: entry.lane, requiredChecks: allChecks ? ALL_CHECKS : entry.required_checks.map(String), e2e, mergeMethod, integrationId, autoIntake }
-    if (entry.lane === 'mivo') Object.assign(parsed, { mivoIntegration, mivoCiWorkflow })
+    const mivoRequireNonAdminApproval = entry.mivo_require_non_admin_approval === undefined ? false : entry.mivo_require_non_admin_approval
+    if (typeof mivoRequireNonAdminApproval !== 'boolean' || (entry.lane !== 'mivo' && entry.mivo_require_non_admin_approval !== undefined)) throw new Error(name + '.mivo_require_non_admin_approval 仅用于 mivo 车道，应为布尔值')
+    if (entry.lane === 'mivo') Object.assign(parsed, { mivoIntegration, mivoCiWorkflow, mivoRequireNonAdminApproval })
     if (entry.checks_status_creators !== undefined) parsed.statusCreators = toStatusCreators(name, entry)
     if (wildcard) defaults[owner] = parsed
     else repos[key] = parsed

@@ -124,6 +124,12 @@ export function createFakeMivo(world, { repo = MIVO, workflow = 'ci.yml' } = {})
     const prefix = `/repos/${repo}`
     const rest = pathname.startsWith(prefix) ? pathname.slice(prefix.length) : null
     if (rest === null) return json(404, { message: 'Not Found' })
+    const permission = rest.match(/^\/collaborators\/([^/]+)\/permission$/)
+    if (permission && method === 'GET' && world.permissions) {
+      const value = world.permissions[decodeURIComponent(permission[1])] ?? { permission: 'none', role_name: '' }
+      return typeof value === 'number' ? json(value, { message: 'fake: permission unavailable' }) : json(200, value)
+    }
+    if (rest === '/activity' && method === 'GET' && world.activity) return json(200, world.activity)
     if (rest === '/rules/branches/main') return json(200, world.rules)
     if (rest === '/branches/main') return json(200, { commit: { sha: world.mainSha } })
     if (rest === `/actions/workflows/${workflow}/runs`) {
@@ -192,8 +198,13 @@ export function createFakeMivo(world, { repo = MIVO, workflow = 'ci.yml' } = {})
       pr.reads = (pr.reads ?? 0) + 1
       return json(200, pr.reads > 1 && pr.restOnReread ? { ...pr.rest, ...pr.restOnReread } : pr.rest)
     }
+    if ((m = rest.match(/^\/pulls\/(\d+)\/reviews$/)) && method === 'GET' && world.reviews) {
+      const page = Number(searchParams.get('page') ?? 1)
+      return json(200, (world.reviews[m[1]] ?? []).slice((page - 1) * 100, page * 100))
+    }
     if ((m = rest.match(/^\/pulls\/(\d+)\/merge$/)) && method === 'PUT') {
-      if (world.mergeResponse !== 200) return json(world.mergeResponse, { message: 'fake: Head branch was modified' })
+      if (world.mergeResponse !== 200) return json(world.mergeResponse, world.mergeError ?? { message: 'fake: Head branch was modified' })
+      if (world.mergeResult) return json(200, world.mergeResult)
       const pr = world.prs[m[1]].rest
       world.lastMerge = { method: body.merge_method, head: body.sha, baseSha: pr.base.ref === 'main' ? world.mainSha : world.integration[pr.base.ref].sha }
       Object.assign(pr, { merged: true, state: 'closed' })

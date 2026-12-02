@@ -36,6 +36,7 @@
       "lane": "mivo",
       "mivo_integration": false,
       "mivo_ci_workflow": "checks.yml",
+      "mivo_require_non_admin_approval": true,
       "merge_method": "squash",
       "required_checks": ["mivo-policy", "mivo-verify", "review-pr"],
       "checks_integration_id": 15368,
@@ -48,9 +49,9 @@
           "shaoshenze-rgb",
           "zhanxinyi-lab"
         ],
-        "label": "review:merge-ready",
+        "label": "mivo-review:merge-ready",
         "base": "main",
-        "label_actors": ["github-actions[bot]"],
+        "label_actors": ["praisebuild[bot]"],
         "order_line_authors": ["PraiseZhu"]
       }
     }
