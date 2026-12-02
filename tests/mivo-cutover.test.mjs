@@ -115,7 +115,7 @@ test('#60 SC3、SC8 新仓只自动接 main 上由 PraiseBuild 打标签的 PR�
     env.next.prs[number] ??= structuredClone(env.next.prs[1])
     const pr = env.next.prs[number]
     Object.assign(pr.rest, { number, base: { ref: base }, body: '合并顺序：无', labels: [{ name: READY }] })
-    pr.events = [labeledEvent(READY, labelActor, number)]
+    pr.events = [labeledEvent(READY, labelActor, number + 20)]
   }
   env.next.prs[1].gql.mergeStateStatus = 'BLOCKED'
   await runTick(env)
@@ -129,16 +129,65 @@ test('#60 SC3、SC8 新仓只自动接 main 上由 PraiseBuild 打标签的 PR�
   assert.equal(list[0].query.base, 'main')
 })
 
-function withReadyLabels(env, { login = MEMBER, approvalActor = ACTIONS_BOT, approvalEventId = 10 } = {}) {
+function withReadyLabels(env, { login = MEMBER, approvalActor = ACTIONS_BOT, approvalEventId = 10, intakeEventId = 20 } = {}) {
   const pr = env.next.prs[1]
   Object.assign(pr.rest, { user: { login }, body: '合并顺序：无', head: { sha: MIVO_HEAD, ref: 'feature/test', repo: { full_name: NEW_REPO } }, labels: [{ name: READY }] })
-  pr.events = [labeledEvent(READY, PRAISE_BUILD, 20)]
+  pr.events = [labeledEvent(READY, PRAISE_BUILD, intakeEventId)]
   if (approvalActor) {
     pr.rest.labels.push({ name: APPROVAL })
     pr.events.push(labeledEvent(APPROVAL, approvalActor, approvalEventId))
   }
   return pr
 }
+
+for (const [role, login, approvalActor] of [['admin', 'PraiseZhu', null], ['非 admin', MEMBER, ACTIONS_BOT]]) {
+  test('#60 SC8 接单标签过时：' + role + ' 不入队，刷新后才合', async () => {
+    const env = await fixture()
+    const pr = withReadyLabels(env, { login, approvalActor, intakeEventId: 4 })
+    const rejected = await runTick(env)
+    assert.deepEqual(env.store.loadQueue().items, [])
+    assert.deepEqual(env.newFake.writes(), [])
+    assert.ok(rejected.events.some(({ type, reason }) => type === 'auto_intake_skipped' && /mivo-review:merge-ready.*未晚于当前提交/.test(reason)))
+    pr.events.push(labeledEvent(READY, PRAISE_BUILD, 25))
+    await runTick(env)
+    assert.equal(env.store.loadQueue().items[0].status, 'merged')
+  })
+
+  test('#60 SC8 接单标签过时：' + role + ' 写入前重读推送活动并拦截', async () => {
+    const env = await fixture()
+    const pr = withReadyLabels(env, { login, approvalActor, approvalEventId: 30 })
+    env.next.reviews[1][0].submitted_at = '2026-11-07T00:00:27Z'
+    env.next.activity = () => [{ after: MIVO_HEAD, timestamp: pr.reads > 1 ? '2026-11-07T00:00:25Z' : PUSHED_AT }]
+    await runTick(env)
+    const [item] = env.store.loadQueue().items
+    assert.match(item.reason, /pr_changed_before_write:.*mivo-review:merge-ready.*未晚于当前提交/)
+    assert.deepEqual(env.newFake.writes(), [])
+  })
+}
+
+test('#60 SC8 接单标签过时：已入队条目遇到新提交也不能沿用旧标签', async () => {
+  const env = await fixture()
+  withReadyLabels(env, { login: 'PraiseZhu', approvalActor: null, intakeEventId: 20 })
+  await runTick({ ...env, shadow: true })
+  const nextHead = 'e'.repeat(40)
+  env.next.prs[1].rest.head.sha = nextHead
+  env.next.statuses[nextHead] = env.next.statuses[MIVO_HEAD]
+  env.next.checks.forEach((check) => { check.head_sha = nextHead })
+  env.next.activity = [{ after: nextHead, timestamp: '2026-11-07T00:00:25Z' }]
+  await runTick(env)
+  assert.match(env.store.loadQueue().items[0].reason, /^auto_intake_label_head:.*未晚于当前提交/)
+  assert.deepEqual(env.newFake.writes(), [])
+})
+
+test('#60 SC8 接单标签过时：查不到推送时间不接单并报告原因', async () => {
+  const env = await fixture()
+  withReadyLabels(env, { login: 'PraiseZhu', approvalActor: null })
+  env.next.activity = []
+  const result = await runTick(env)
+  assert.deepEqual(env.store.loadQueue().items, [])
+  assert.deepEqual(env.newFake.writes(), [])
+  assert.ok(toEventLines(result.events).some((line) => /auto_intake_failed.*读不到.*推送时间/.test(line)))
+})
 
 for (const [label, options, reason] of [
   ['当前提交获批', {}, null],
@@ -225,6 +274,8 @@ for (const [status, message] of [
   assert.ok(!toEventLines(second.events).some((line) => line.includes('merge_blocked')))
   const nextHead = 'e'.repeat(40)
   pr.rest.head.sha = nextHead
+  env.next.activity = [{ after: nextHead, timestamp: '2026-11-07T00:00:25Z' }]
+  pr.events.push(labeledEvent(READY, PRAISE_BUILD, 30))
   env.next.statuses[nextHead] = env.next.statuses[MIVO_HEAD]
   env.next.checks.forEach((check) => { check.head_sha = nextHead })
   env.next.mergeResponse = 200

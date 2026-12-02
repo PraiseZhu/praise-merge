@@ -111,7 +111,7 @@ export default {
     }
     if (target.hold) return { reason: target.hold }
 
-    const actor = await toAutoIntakeActorVerdict(item, pr, facts)
+    const actor = await toAutoIntakeActorVerdict(item, pr, facts, approvalRequired)
     // 读不到标签操作者记在条目上，本轮最后和接单出错一起决定叫不叫醒伙伴（见 auto-intake.mjs settleAutoIntakeErrors）
     if (actor?.readFailed) item.autoIntakeReadError = actor.reason
     else delete item.autoIntakeReadError
@@ -289,8 +289,9 @@ async function readPrChangeBeforeWrite({ item, base, head, client, verifyApprova
   }
   if (verifyApproval && changes.length === 0) {
     if (item.autoIntakeLabel && !item.autoIntakeBypassHead) {
-      const actor = await toAutoIntakeActorVerdict(item, pr, facts)
+      const actor = await toAutoIntakeActorVerdict(item, pr, facts, true)
       if (actor && !actor.ok) changes.push(actor.reason)
+      if (actor?.readFailed) item.autoIntakeReadError = actor.reason
     }
     const reason = await verifyApproval(pr, facts)
     if (reason) changes.push(reason)
@@ -371,13 +372,13 @@ async function toDirectMerge({ item, head, base, baseSha, mergeMethod, laneState
 }
 
 // 自动接单按接单时的路径重验：维护者放行绑定授权 head，普通路径要求可信标签。
-async function toAutoIntakeActorVerdict(item, pr, facts) {
+async function toAutoIntakeActorVerdict(item, pr, facts, requireCurrentHead) {
   if (item.autoIntakeBypassHead) {
     if (item.autoIntakeBypassHead !== pr.head.sha || item.headShaAtAuth !== pr.head.sha) return { ok: false, reason: 'auto_intake_maintainer_bypass: head 与接单授权时不一致' }
     return toMaintainerBypassVerdict({ facts, pr, repo: item.repo })
   }
   if (!item.autoIntakeLabel || toLabelMissing(item, pr)) return null
-  return toLabelActorVerdict({ facts, label: item.autoIntakeLabel, actors: item.autoIntakeLabelActors })
+  return toLabelActorVerdict({ facts, label: item.autoIntakeLabel, actors: item.autoIntakeLabelActors, currentPr: requireCurrentHead ? pr : undefined })
 }
 
 function isRuleRefusal(err) {

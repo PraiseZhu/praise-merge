@@ -129,7 +129,7 @@ export function createFakeMivo(world, { repo = MIVO, workflow = 'ci.yml' } = {})
       const value = world.permissions[decodeURIComponent(permission[1])] ?? { permission: 'none', role_name: '' }
       return typeof value === 'number' ? json(value, { message: 'fake: permission unavailable' }) : json(200, value)
     }
-    if (rest === '/activity' && method === 'GET' && world.activity) return json(200, world.activity)
+    if (rest === '/activity' && method === 'GET' && world.activity) return json(200, typeof world.activity === 'function' ? world.activity() : world.activity)
     if (rest === '/rules/branches/main') return json(200, world.rules)
     if (rest === '/branches/main') return json(200, { commit: { sha: world.mainSha } })
     if (rest === `/actions/workflows/${workflow}/runs`) {

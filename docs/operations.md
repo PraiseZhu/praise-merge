@@ -33,7 +33,7 @@ node ~/praise-merge-runtime/scripts/doctor.mjs --config ~/praise-merge-runtime/c
 
 - 新仓只收 main：`mivo_integration: false`，`auto_intake.base: "main"`；用 `checks.yml` 检查当前 main 提交的 push CI，合并方式为 squash。
 - 新仓的三项必需检查：`mivo-policy` 是 `github-actions[bot]` 写的提交状态（见 `checks_status_creators`）；`mivo-verify` 和 `review-pr` 是 App 15368 写的检查运行。
-- 新仓自动接单只认 PraiseBuild（`praisebuild[bot]`）打的 `mivo-review:merge-ready`；作者白名单不变。维护者放行仍可代替自动接单标签，但不代替下述批准门槛；手动接单也不跳过批准门槛。
+- 新仓自动接单只认 PraiseBuild（`praisebuild[bot]`）在当前提交推送后打的 `mivo-review:merge-ready`；接单和写入前都核验，读不到推送时间时不采用标签并报告原因。作者白名单不变。维护者放行仍可代替自动接单标签，但不代替下述批准门槛；手动接单也不跳过批准门槛。
 - 启用 `mivo_require_non_admin_approval: true` 后，Praise Merge App 读取**目标仓**作者的权限。查实是 admin 时不要求批准；其他作者（包括权限读不到、会记录原因的情况）需要当前提交的批准，以及当前提交推送后由 `github-actions[bot]` 打的 `review:merge-ready`。标签与批准在写入前复核；读不到推送时间或批准证据时不合并。
 - GitHub 明确按规则拒合时，会记录原始原因和被挡住的提交，下一轮不会重试同一提交。同一 PR 推新提交后重新走门槛；同一提交修掉阻塞后，由操作者确认并重新发出明确的合并请求。
 
