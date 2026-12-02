@@ -23,8 +23,9 @@ scripts/deploy.sh --apply         # 真的拷到 ~/praise-merge-runtime/
 node ~/praise-merge-runtime/scripts/doctor.mjs --config ~/praise-merge-runtime/config
 ```
 
-- 演练和正式部署都只同步源工作树里 Git 跟踪的文件，不复制未跟踪的文件，也不自动删除运行目录里的任何文件。源仓已移除或改名的旧文件也会留在运行目录；如需清理，先确认不再使用，再单独处理。
-- 不同步整个 `config/`（包括示例和备份）、`state/`、`DISABLED`，以及宿主管理的调度前置检查目录 `scripts/schedule-checks/`。首次部署时从源仓 `config/*.example.json` 参考创建运行配置；已有配置无需重建。正式部署后仍会更新 `VERSION`。
+- 从干净的 Git 工作树部署。脚本只同步受管文件；根据运行目录 `VERSION` 对应的源提交，只清理上一版受管、当前提交已移除且仍存在的文件。预览逐个列出 `deleting …`，没有旧文件要清理时不会列删除。不会递归删除目录或清理非受管文件。
+- 不同步或清理整个 `config/`（包括示例和备份）、`state/`、`DISABLED`、`*.bak` / `*.bak-*` 备份，以及宿主管理的调度前置检查目录 `scripts/schedule-checks/`。首次部署时从源仓 `config/*.example.json` 参考创建运行配置；已有配置无需重建。
+- 已有部署但缺少 `VERSION`、或源仓找不到 `VERSION` 对应提交时，预览和正式部署都会报错，不改运行目录。先核实实际部署的版本、取回相应源提交，再重新预览；不要用当前提交猜填。正式部署成功后才写入新的 `VERSION`。
 - 正在跑的一轮不受影响，下一轮起就用新代码。
 - `doctor` 必须全部 pass 才算部署完成。它检查：私钥存在且权限是 600、私钥不在 `~/AI-Agent` 下、两个安装都能换到令牌、令牌权限与期望的 10 项完全一致（2026-11-21 加了 `issues: write`，2026-11-22 用户确认 `discussions: write` 也是有意加的，#55）、policy 里的仓都在安装范围内。App 设置里改了权限后，两份安装（PraiseZhu 个人、xindong 组织）都要点同意，令牌才带上新权限；没同意时 `doctor` 会写明差在哪项。xindong 那份要组织管理员同意。
 
