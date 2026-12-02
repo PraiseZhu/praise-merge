@@ -2,9 +2,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { writeFileSync, readFileSync, mkdirSync, chmodSync, existsSync, readdirSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { writeFileSync, readFileSync, mkdirSync, chmodSync, existsSync, readdirSync, copyFileSync, statSync, utimesSync } from 'node:fs'
 import { join, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createInterface } from 'node:readline'
 import { runDoctor, EXPECTED_PERMISSIONS } from '../scripts/doctor.mjs'
 import { toEventLines } from '../src/events.mjs'
@@ -13,6 +14,12 @@ import { makeTempDir, makePrivateKey } from './helpers/fake-github.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const SECRET_SHAPES = [/BEGIN [A-Z ]*PRIVATE KEY/, /ghs_[A-Za-z0-9]{20}/, /eyJ[A-Za-z0-9_-]{10,}\./]
+
+function fixtureGit(source, ...args) {
+  const res = spawnSync('git', ['-C', source, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgSign=false', '-c', 'core.hooksPath=/dev/null', ...args], { encoding: 'utf8' })
+  assert.equal(res.status, 0, res.stderr)
+  return res.stdout.trim()
+}
 
 // SC1 doctor ------------------------------------------------------------------------------------
 function doctorFixture({ keyMode = 0o600, keyUnderSynced = false, appId = 5642127 } = {}) {
@@ -117,7 +124,7 @@ test('SC2 deploy.sh：不带 --apply 不写任何文件；带 --apply 不覆盖�
   assert.equal(readFileSync(join(target, 'config', 'policy.json'), 'utf8'), '{"real":true}')
   assert.equal(readFileSync(join(target, 'state', 'queue.json'), 'utf8'), '{"items":[]}')
   assert.ok(existsSync(join(target, 'DISABLED')))
-  assert.equal(existsSync(join(target, 'stale.txt')), false)
+  assert.equal(readFileSync(join(target, 'stale.txt'), 'utf8'), 'old code')
   assert.equal(existsSync(join(target, '.git')), false)
   assert.match(readFileSync(join(target, 'VERSION'), 'utf8'), /^[0-9a-f]{40}|unknown/)
 })
@@ -130,15 +137,59 @@ test('#32 SC7 deploy.sh --apply 不删除运行目录里宿主管理的 scripts/
 
   const dry = spawnSync('bash', [join(root, 'scripts', 'deploy.sh'), '--target', target], { encoding: 'utf8' })
   assert.equal(dry.status, 0, dry.stderr)
-  // GNU rsync 写成 `*deleting   <路径>`，macOS 的 openrsync 写成 `deleting <路径>`
-  assert.doesNotMatch(dry.stdout, /deleting\s+scripts\/schedule-checks/)
-  assert.match(dry.stdout, /deleting\s+scripts\/stale\.mjs/)
+  assert.doesNotMatch(dry.stdout, /^\*?deleting\s/m)
 
   const res = spawnSync('bash', [join(root, 'scripts', 'deploy.sh'), '--target', target, '--apply'], { encoding: 'utf8' })
   assert.equal(res.status, 0, res.stderr)
   assert.equal(readFileSync(join(target, 'scripts', 'schedule-checks', 'token.mjs'), 'utf8'), '// 宿主管理的前置检查')
-  assert.equal(existsSync(join(target, 'scripts', 'stale.mjs')), false, '其余旧文件照常删掉')
+  assert.equal(readFileSync(join(target, 'scripts', 'stale.mjs'), 'utf8'), 'old code')
   assert.ok(existsSync(join(target, 'scripts', 'cindy-tick.mjs')))
+})
+
+test('#52 SC1–3 deploy.sh 只更新受管文件，保留本地文件和整个 config 的 hash 与 mtime', () => {
+  const sandbox = makeTempDir()
+  const source = join(sandbox, 'source')
+  const target = join(sandbox, 'runtime')
+  mkdirSync(join(source, 'scripts'), { recursive: true })
+  mkdirSync(join(source, 'config'))
+  mkdirSync(join(target, 'config'), { recursive: true })
+  copyFileSync(join(root, 'scripts', 'deploy.sh'), join(source, 'scripts', 'deploy.sh'))
+  writeFileSync(join(source, 'managed file.txt'), 'new code')
+  writeFileSync(join(source, 'config', 'app.example.json'), 'source example')
+  fixtureGit(source, 'init', '--quiet')
+  fixtureGit(source, 'add', '.')
+  fixtureGit(source, 'commit', '-qm', 'fixture release')
+  writeFileSync(join(target, 'managed file.txt'), 'old managed code')
+
+  const protectedFiles = ['config/app.json.bak', 'config/app.example.json', '_tmp/history.txt']
+  for (const name of protectedFiles) {
+    const path = join(target, name)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, 'runtime: ' + name)
+    utimesSync(path, 1_700_000_000, 1_700_000_000)
+  }
+  const fingerprint = (name) => {
+    const path = join(target, name)
+    assert.ok(existsSync(path), '部署不能删除 ' + name)
+    return { hash: createHash('sha256').update(readFileSync(path)).digest('hex'), mtime: statSync(path).mtimeMs }
+  }
+  const before = protectedFiles.map(fingerprint)
+  const deploy = (...args) => spawnSync('bash', [join(source, 'scripts', 'deploy.sh'), '--target', target, ...args], { encoding: 'utf8' })
+  const dry = deploy()
+  assert.equal(dry.status, 0, dry.stderr)
+  assert.deepEqual(protectedFiles.map(fingerprint), before)
+  assert.equal(readFileSync(join(target, 'managed file.txt'), 'utf8'), 'old managed code')
+
+  const applied = deploy('--apply')
+  assert.equal(applied.status, 0, applied.stderr)
+  assert.deepEqual(protectedFiles.map(fingerprint), before)
+  assert.doesNotMatch(dry.stdout, /^\*?deleting\s|config\//m)
+  assert.equal(readFileSync(join(target, 'managed file.txt'), 'utf8'), 'new code')
+
+  writeFileSync(join(source, 'local-only.txt'), 'untracked source')
+  const reapplied = deploy('--apply')
+  assert.equal(reapplied.status, 0, reapplied.stderr)
+  assert.equal(existsSync(join(target, 'local-only.txt')), false)
 })
 
 test('SC2 deploy.sh 拒绝把运行目录放在 ~/AI-Agent 下', () => {
@@ -146,6 +197,82 @@ test('SC2 deploy.sh 拒绝把运行目录放在 ~/AI-Agent 下', () => {
   const res = spawnSync('bash', [join(root, 'scripts', 'deploy.sh'), '--target', join(home, 'AI-Agent', 'x'), '--apply'], { encoding: 'utf8', env: { ...process.env, HOME: home } })
   assert.equal(res.status, 2)
   assert.equal(existsSync(join(home, 'AI-Agent')), false)
+})
+
+for (const [kind, dir, id, moduleSource, loader] of [
+  ['车道', 'lanes', 'fixture-lane', 'export default { id: "fixture-lane", process() {} }', 'loadLanes'],
+  ['门禁', 'gates', 'fixture-gate', 'export default { id: "fixture-gate", lanes: [], check() {} }', 'loadGates'],
+]) {
+  test('#52 SC4 已部署的' + kind + '改名后，清理旧文件且实际加载正常', async () => {
+    const sandbox = makeTempDir()
+    const source = join(sandbox, 'source')
+    const target = join(sandbox, 'runtime')
+    const moduleDir = join('src', dir)
+    const oldName = join(moduleDir, 'old fixture.mjs')
+    const newName = join(moduleDir, 'renamed fixture.mjs')
+    mkdirSync(join(source, 'scripts'), { recursive: true })
+    mkdirSync(join(source, moduleDir), { recursive: true })
+    copyFileSync(join(root, 'scripts', 'deploy.sh'), join(source, 'scripts', 'deploy.sh'))
+    copyFileSync(join(root, moduleDir, 'index.mjs'), join(source, moduleDir, 'index.mjs'))
+    writeFileSync(join(source, oldName), moduleSource)
+    const git = (...args) => fixtureGit(source, ...args)
+    const deploy = (...args) => {
+      const res = spawnSync('bash', [join(source, 'scripts', 'deploy.sh'), '--target', target, ...args], { encoding: 'utf8', env: { ...process.env, HOME: sandbox } })
+      assert.equal(res.status, 0, res.stderr)
+      return res.stdout
+    }
+    git('init', '--quiet')
+    const retiredName = join(moduleDir, 'retired.txt')
+    const backupName = join(moduleDir, 'retired.txt.bak-20261202')
+    writeFileSync(join(source, retiredName), 'no longer managed')
+    writeFileSync(join(source, backupName), 'historical tracked backup')
+    git('add', '.')
+    git('commit', '-qm', 'previous release')
+    deploy('--apply')
+    assert.equal(readFileSync(join(target, oldName), 'utf8'), moduleSource)
+
+    const localBackup = join(target, 'src', dir, 'old fixture.mjs.bak')
+    writeFileSync(localBackup, 'operator backup')
+    writeFileSync(join(target, backupName), 'historical deployed backup')
+    git('mv', '--', oldName, newName)
+    git('rm', '--', retiredName, backupName)
+    git('commit', '-qm', 'rename deployed module')
+    const preview = deploy()
+    assert.ok(existsSync(join(target, oldName)), '预览不能实际删除文件')
+    deploy('--apply')
+
+    const deployedLoader = await import(pathToFileURL(join(target, moduleDir, 'index.mjs')).href)
+    const loaded = await deployedLoader[loader]()
+    assert.deepEqual(kind === '车道' ? [...loaded.keys()] : loaded.map((gate) => gate.id), [id])
+    assert.equal(existsSync(join(target, oldName)), false)
+    assert.equal(existsSync(join(target, retiredName)), false)
+    assert.equal(readFileSync(join(target, newName), 'utf8'), moduleSource)
+    assert.equal(readFileSync(localBackup, 'utf8'), 'operator backup')
+    assert.equal(readFileSync(join(target, backupName), 'utf8'), 'historical deployed backup')
+    assert.deepEqual(preview.split('\n').filter((line) => line.startsWith('deleting ')), ['deleting ' + oldName, 'deleting ' + retiredName])
+    assert.equal(readFileSync(join(target, 'VERSION'), 'utf8').trim(), git('rev-parse', 'HEAD'))
+  })
+}
+
+test('#52 SC1 已部署但无法确定上一版时，预览和正式部署均报错且不写目标', () => {
+  const sandbox = makeTempDir()
+  const target = join(sandbox, 'runtime')
+  const bin = join(target, 'bin', 'praise-merge')
+  const version = join(target, 'VERSION')
+  mkdirSync(dirname(bin), { recursive: true })
+  writeFileSync(bin, 'old managed command')
+  const deploy = (...args) => spawnSync('bash', [join(root, 'scripts', 'deploy.sh'), '--target', target, ...args], { encoding: 'utf8', env: { ...process.env, HOME: sandbox } })
+  for (const [previous, error] of [['', /缺少 VERSION/], ['0'.repeat(40), /无法从 VERSION 找到上一版部署提交/]]) {
+    if (previous) writeFileSync(version, previous + '\n')
+    for (const args of [[], ['--apply']]) {
+      const res = deploy(...args)
+      assert.equal(res.status, 2, res.stderr)
+      assert.match(res.stderr, error)
+      assert.equal(readFileSync(bin, 'utf8'), 'old managed command')
+      assert.deepEqual(readdirSync(target).sort(), previous ? ['VERSION', 'bin'] : ['bin'])
+      if (previous) assert.equal(readFileSync(version, 'utf8'), previous + '\n')
+    }
+  }
 })
 
 // SC3 事件 --------------------------------------------------------------------------------------
