@@ -27,6 +27,16 @@ node ~/praise-merge-runtime/scripts/doctor.mjs --config ~/praise-merge-runtime/c
 - 正在跑的一轮不受影响，下一轮起就用新代码。
 - `doctor` 必须全部 pass 才算部署完成。它检查：私钥存在且权限是 600、私钥不在 `~/AI-Agent` 下、两个安装都能换到令牌、令牌权限与期望的 10 项完全一致（2026-11-21 加了 `issues: write`，2026-11-22 用户确认 `discussions: write` 也是有意加的，#55）、policy 里的仓都在安装范围内。App 设置里改了权限后，两份安装（PraiseZhu 个人、xindong 组织）都要点同意，令牌才带上新权限；没同意时 `doctor` 会写明差在哪项。xindong 那份要组织管理员同意。
 
+## 迁到 Mivo 新仓
+
+迁移当天，由 [换仓脚本](https://github.com/PraiseZhu/Review-PR/issues/265) 在 Mini 的 `~/praise-merge-runtime/config/policy.json` 的 `repos` 加入 `config/policy.example.json` 里的 `xindong/cindy-mivo-plugin` 条目。
+
+- 新仓只收 main：`mivo_integration: false`，`auto_intake.base: "main"`；用 `checks.yml` 检查当前 main 提交的 push CI，合并方式为 squash。
+- 新仓的三项必需检查：`mivo-policy` 是 `github-actions[bot]` 写的提交状态（见 `checks_status_creators`）；`mivo-verify` 和 `review-pr` 是 App 15368 写的检查运行。
+- 自动接单的标签和作者白名单不变，但新仓只认 `github-actions[bot]` 打的 `review:merge-ready`。新仓按当前提交的批准、检查和讨论状态打标签，不由审查机代打。
+
+部署本 PR 不会改线上配置。切换前保留旧仓原有条目；两段并存时，各按自己的规则接单。启用新条目前，确认 App 已获新仓权限，且新仓 main 的生效规则已要求这三项检查。缺一项时，合并伙伴会冻结新仓，不影响老仓。
+
 ## 合并伙伴（Cindy 伙伴）
 
 | 项 | 取值 |

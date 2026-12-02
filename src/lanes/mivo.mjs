@@ -15,11 +15,11 @@
 // 依赖顺序由 tick 保证（依赖没 merged 就不会走到这里），所以有依赖的 PR 要等前一个真正合进去才处理。
 import { createFacts } from '../facts.mjs'
 import { toMaintainerBypassVerdict } from '../maintainer-bypass.mjs'
-import { MIVO_INTEGRATION_MERGE_METHOD, MIVO_INTEGRATION_REVIEW_CHECK, toAuthorMismatch } from '../policy.mjs'
+import { MIVO_INTEGRATION_MERGE_METHOD, MIVO_INTEGRATION_REVIEW_CHECK, toAuthorMismatch, toMivoBaseMismatch } from '../policy.mjs'
 import { toLabelActorVerdict, toLabelMissing } from '../auto-intake.mjs'
 import { toRequiredChecksVerdict } from '../mivo-required.mjs'
 import { GitHubError } from '../github.mjs'
-import { CAUSE_ROUND_TIMEOUT_MS, classifyBranchCi, toCiRunHold, toMainRedEvents, watchIntegrationBranches, withRedCause } from '../ci-watch.mjs'
+import { CAUSE_ROUND_TIMEOUT_MS, classifyBranchCi, readBranchCiRun, toCiRunHold, toMainRedEvents, watchIntegrationBranches, withRedCause } from '../ci-watch.mjs'
 
 const PR_QUERY = 'query($owner:String!,$name:String!,$number:Int!,$branch:String!){repository(owner:$owner,name:$name){pullRequest(number:$number){id mergeStateStatus mergeQueueEntry{state}} mergeQueue(branch:$branch){id}}}'
 const ENQUEUE = 'mutation($id:ID!,$oid:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$oid}){mergeQueueEntry{id state}}}'
@@ -46,8 +46,9 @@ export default {
     delete laneState.checkedBaseShas
     // 找弄红它的 PR 这一轮总共的限时：集成分支和 main 共用一个，同一轮红了好几个分支也不会累加过巡检上限
     const causeBudget = AbortSignal.timeout(CAUSE_ROUND_TIMEOUT_MS)
-    const mainRed = (sha, ci) => withRedCause({ client, repo, toCheckVerdict, budget: causeBudget, events: toMainRedEvents({ repo, laneState, sha, ci }) })
-    const watched = await watchIntegrationBranches({ repo, client, laneState, toCheckVerdict, openPrs, causeBudget })
+    const workflow = repoPolicy.mivoCiWorkflow
+    const mainRed = (sha, ci) => withRedCause({ client, repo, toCheckVerdict, workflow, budget: causeBudget, events: toMainRedEvents({ repo, laneState, sha, ci }) })
+    const watched = repoPolicy.mivoIntegration === false ? [] : await watchIntegrationBranches({ repo, client, laneState, toCheckVerdict, openPrs, causeBudget })
     const required = await toRequiredChecksVerdict({ client, repo, repoPolicy, branch: MAIN })
     if (!required.ok) {
       laneState.frozen = { reason: required.reason, at: new Date().toISOString() }
@@ -59,8 +60,7 @@ export default {
       return { stopLane: true, events: [...watched, ...events, ...red] }
     }
     const mainSha = (await client.request('GET', `/repos/${repo}/branches/${MAIN}`)).commit.sha
-    const runs = await client.request('GET', `/repos/${repo}/actions/workflows/ci.yml/runs?branch=${MAIN}&event=push&head_sha=${mainSha}&per_page=1`)
-    const latest = runs.workflow_runs?.[0]
+    const latest = await readBranchCiRun({ client, repo, branch: MAIN, sha: mainSha, workflow })
     const ciHold = toCiRunHold(latest)
     const verdict = ciHold ? null : await toCheckVerdict({ client, repo, sha: mainSha })
     const ci = classifyBranchCi(latest, verdict)
@@ -83,6 +83,10 @@ export default {
     if (!item.seenHeads.includes(head)) item.seenHeads.push(head)
     // 授权时的目标分支；#20 之前入队的条目没有记录，那时只收 main
     const base = item.base ?? MAIN
+    if (repoPolicy.mivoIntegration === false) {
+      const mismatch = toMivoBaseMismatch(repoPolicy, pr.base?.ref, item.repo) ?? toMivoBaseMismatch(repoPolicy, base, item.repo)
+      if (mismatch) return { reason: mismatch }
+    }
     // 授权后 PR 被改到别的分支：不按新分支去查规则（新分支可能根本不在规则集里），直接不合
     if (base !== MAIN && pr.base.ref !== base) return { reason: `base: 期望 ${base}，实际 ${pr.base.ref}` }
 
@@ -149,8 +153,7 @@ async function toIntegrationTarget({ repo, branch, repoPolicy, laneState, client
     if (err instanceof GitHubError && err.status === 404) return { hold: `base_branch_missing: ${branch} 不存在` }
     throw err
   }
-  const runs = await client.request('GET', `/repos/${repo}/actions/workflows/ci.yml/runs?branch=${encodeURIComponent(branch)}&event=push&head_sha=${sha}&per_page=1`)
-  const latest = runs.workflow_runs?.[0]
+  const latest = await readBranchCiRun({ client, repo, branch, sha })
   const ciHold = toCiRunHold(latest)
   if (ciHold) return { hold: `base_ci_not_success: ${branch} ${sha.slice(0, 8)} ${ciHold}` }
   const notGreen = await toNotGreenChecks({ client, repo, sha })
@@ -360,6 +363,13 @@ async function toMivoFailures({ item, pr, gql, base, repoPolicy, facts, actor })
   const states = await facts.checkStates(pr.head.sha)
   const bad = repoPolicy.requiredChecks.flatMap((context) => {
     const s = states.get(context)
+    const statusCreator = repoPolicy.statusCreators?.get(context)
+    if (statusCreator !== undefined) {
+      const status = s?.kind === 'status' ? s : s?.shadowedStatus
+      if (!status?.passed) return [`${context}=${status?.state ?? 'missing'}`]
+      if (status.creator !== statusCreator) return [`${context}: 提交状态写入方不是 ${statusCreator}`]
+      return []
+    }
     if (!s?.passed) return [`${context}=${s?.state ?? 'missing'}`]
     if (repoPolicy.integrationId !== null && (s.kind !== 'check' || s.appId !== repoPolicy.integrationId)) return [`${context}: 写入方不是 integration ${repoPolicy.integrationId}`]
     return []
