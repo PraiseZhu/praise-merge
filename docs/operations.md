@@ -23,7 +23,8 @@ scripts/deploy.sh --apply         # 真的拷到 ~/praise-merge-runtime/
 node ~/praise-merge-runtime/scripts/doctor.mjs --config ~/praise-merge-runtime/config
 ```
 
-- `deploy.sh` 不会覆盖运行目录里的 `config/app.json`、`config/policy.json`，也不碰 `state/`、`DISABLED`，以及宿主管理的调度前置检查目录 `scripts/schedule-checks/`（本仓不放这个目录，部署时不删）。
+- 演练和正式部署都只同步源工作树里 Git 跟踪的文件，不复制未跟踪的文件，也不自动删除运行目录里的任何文件。源仓已移除或改名的旧文件也会留在运行目录；如需清理，先确认不再使用，再单独处理。
+- 不同步整个 `config/`（包括示例和备份）、`state/`、`DISABLED`，以及宿主管理的调度前置检查目录 `scripts/schedule-checks/`。首次部署时从源仓 `config/*.example.json` 参考创建运行配置；已有配置无需重建。正式部署后仍会更新 `VERSION`。
 - 正在跑的一轮不受影响，下一轮起就用新代码。
 - `doctor` 必须全部 pass 才算部署完成。它检查：私钥存在且权限是 600、私钥不在 `~/AI-Agent` 下、两个安装都能换到令牌、令牌权限与期望的 10 项完全一致（2026-11-21 加了 `issues: write`，2026-11-22 用户确认 `discussions: write` 也是有意加的，#55）、policy 里的仓都在安装范围内。App 设置里改了权限后，两份安装（PraiseZhu 个人、xindong 组织）都要点同意，令牌才带上新权限；没同意时 `doctor` 会写明差在哪项。xindong 那份要组织管理员同意。
 

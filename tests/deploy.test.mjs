@@ -2,7 +2,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { writeFileSync, readFileSync, mkdirSync, chmodSync, existsSync, readdirSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { writeFileSync, readFileSync, mkdirSync, chmodSync, existsSync, readdirSync, copyFileSync, statSync, utimesSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createInterface } from 'node:readline'
@@ -117,7 +118,7 @@ test('SC2 deploy.sh：不带 --apply 不写任何文件；带 --apply 不覆盖�
   assert.equal(readFileSync(join(target, 'config', 'policy.json'), 'utf8'), '{"real":true}')
   assert.equal(readFileSync(join(target, 'state', 'queue.json'), 'utf8'), '{"items":[]}')
   assert.ok(existsSync(join(target, 'DISABLED')))
-  assert.equal(existsSync(join(target, 'stale.txt')), false)
+  assert.equal(readFileSync(join(target, 'stale.txt'), 'utf8'), 'old code')
   assert.equal(existsSync(join(target, '.git')), false)
   assert.match(readFileSync(join(target, 'VERSION'), 'utf8'), /^[0-9a-f]{40}|unknown/)
 })
@@ -130,15 +131,60 @@ test('#32 SC7 deploy.sh --apply 不删除运行目录里宿主管理的 scripts/
 
   const dry = spawnSync('bash', [join(root, 'scripts', 'deploy.sh'), '--target', target], { encoding: 'utf8' })
   assert.equal(dry.status, 0, dry.stderr)
-  // GNU rsync 写成 `*deleting   <路径>`，macOS 的 openrsync 写成 `deleting <路径>`
-  assert.doesNotMatch(dry.stdout, /deleting\s+scripts\/schedule-checks/)
-  assert.match(dry.stdout, /deleting\s+scripts\/stale\.mjs/)
+  assert.doesNotMatch(dry.stdout, /^\*?deleting\s/m)
 
   const res = spawnSync('bash', [join(root, 'scripts', 'deploy.sh'), '--target', target, '--apply'], { encoding: 'utf8' })
   assert.equal(res.status, 0, res.stderr)
   assert.equal(readFileSync(join(target, 'scripts', 'schedule-checks', 'token.mjs'), 'utf8'), '// 宿主管理的前置检查')
-  assert.equal(existsSync(join(target, 'scripts', 'stale.mjs')), false, '其余旧文件照常删掉')
+  assert.equal(readFileSync(join(target, 'scripts', 'stale.mjs'), 'utf8'), 'old code')
   assert.ok(existsSync(join(target, 'scripts', 'cindy-tick.mjs')))
+})
+
+test('#52 SC1–3 deploy.sh 只更新受管文件，保留本地文件和整个 config 的 hash 与 mtime', () => {
+  const sandbox = makeTempDir()
+  const source = join(sandbox, 'source')
+  const target = join(sandbox, 'runtime')
+  mkdirSync(join(source, 'scripts'), { recursive: true })
+  mkdirSync(join(source, 'config'))
+  mkdirSync(join(target, 'config'), { recursive: true })
+  copyFileSync(join(root, 'scripts', 'deploy.sh'), join(source, 'scripts', 'deploy.sh'))
+  writeFileSync(join(source, 'managed file.txt'), 'new code')
+  writeFileSync(join(source, 'config', 'app.example.json'), 'source example')
+  for (const args of [['init', '--quiet'], ['add', '--', 'scripts/deploy.sh', 'managed file.txt', 'config/app.example.json']]) {
+    const git = spawnSync('git', ['-C', source, ...args], { encoding: 'utf8' })
+    assert.equal(git.status, 0, git.stderr)
+  }
+  writeFileSync(join(target, 'managed file.txt'), 'old managed code')
+
+  const protectedFiles = ['config/app.json.bak', 'config/app.example.json', '_tmp/history.txt']
+  for (const name of protectedFiles) {
+    const path = join(target, name)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, 'runtime: ' + name)
+    utimesSync(path, 1_700_000_000, 1_700_000_000)
+  }
+  const fingerprint = (name) => {
+    const path = join(target, name)
+    assert.ok(existsSync(path), '部署不能删除 ' + name)
+    return { hash: createHash('sha256').update(readFileSync(path)).digest('hex'), mtime: statSync(path).mtimeMs }
+  }
+  const before = protectedFiles.map(fingerprint)
+  const deploy = (...args) => spawnSync('bash', [join(source, 'scripts', 'deploy.sh'), '--target', target, ...args], { encoding: 'utf8' })
+  const dry = deploy()
+  assert.equal(dry.status, 0, dry.stderr)
+  assert.deepEqual(protectedFiles.map(fingerprint), before)
+  assert.equal(readFileSync(join(target, 'managed file.txt'), 'utf8'), 'old managed code')
+
+  const applied = deploy('--apply')
+  assert.equal(applied.status, 0, applied.stderr)
+  assert.deepEqual(protectedFiles.map(fingerprint), before)
+  assert.doesNotMatch(dry.stdout, /^\*?deleting\s|config\//m)
+  assert.equal(readFileSync(join(target, 'managed file.txt'), 'utf8'), 'new code')
+
+  writeFileSync(join(source, 'local-only.txt'), 'untracked source')
+  const reapplied = deploy('--apply')
+  assert.equal(reapplied.status, 0, reapplied.stderr)
+  assert.equal(existsSync(join(target, 'local-only.txt')), false)
 })
 
 test('SC2 deploy.sh 拒绝把运行目录放在 ~/AI-Agent 下', () => {
