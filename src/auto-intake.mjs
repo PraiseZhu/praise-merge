@@ -35,7 +35,7 @@ export function toLabelMissing(item, pr) {
 
 // 标签最近一次 labeled 事件的操作者在不在名单里。读不到（请求失败、分页没读完）、没有 labeled 事件、不在名单都按不满足：
 // 返回 { ok: false, reason, readFailed }，readFailed 表示是读失败而不是操作者不对
-export async function toLabelActorVerdict({ facts, label, actors }) {
+export async function toLabelActorVerdict({ facts, label, actors, currentPr }) {
   if (!Array.isArray(actors) || actors.length === 0) return { ok: false, reason: 'auto_intake_label_actor: 条目没有记录 label_actors', readFailed: false }
   let latest
   try {
@@ -45,12 +45,23 @@ export async function toLabelActorVerdict({ facts, label, actors }) {
   }
   if (!latest) return { ok: false, reason: `auto_intake_label_actor: 没找到标签 ${label} 的 labeled 事件`, readFailed: false }
   if (!actors.includes(latest.login)) return { ok: false, reason: `auto_intake_label_actor: 标签 ${label} 最近一次由 ${latest.login} 挂上，期望 ${actors.join(' 或 ')}`, readFailed: false }
-  return { ok: true }
+  if (currentPr) {
+    try {
+      const pushed = await facts.headPushedAt(currentPr)
+      const labeled = Date.parse(latest.at ?? '')
+      if (!Number.isFinite(labeled)) return { ok: false, reason: 'auto_intake_label_head: 读不到标签 ' + label + ' 的挂标时间', readFailed: true }
+      if (labeled <= pushed) return { ok: false, reason: 'auto_intake_label_head: 标签 ' + label + ' 未晚于当前提交推送，等审查机重新挂标', readFailed: false }
+    } catch (error) {
+      return { ok: false, reason: 'auto_intake_label_head: 读不到标签 ' + label + ' 对应的当前提交推送时间（' + error.message + '）', readFailed: true }
+    }
+  }
+  return { ok: true, at: latest.at }
 }
 
 // 已有条目时还接不接：未完成的、已合并或已关闭的不接；过期的接；被移出队列、被拒、依赖失败的只在 head 变了时接
 function toIntakeVerdict(prev, head) {
   if (!prev) return true
+  if (prev.mergeBlocked?.head === head) return false
   if (!FINAL_STATUSES.has(prev.status)) return false
   if (prev.status === 'merged' || prev.status === 'closed') return false
   if (prev.status === 'expired') return true
@@ -67,7 +78,7 @@ export async function intakeAutoPrs({ queue, policy, laneStates, clientFor, shad
   for (const [repo, repoPolicy] of Object.entries(policy.repos)) {
     const rule = repoPolicy.autoIntake
     if (!rule || laneStates[repo]?.frozen) continue
-    errors[repo] = await intakeRepo({ repo, rule, queue, clientFor, shadow, now, events, openPrs, laneState: (laneStates[repo] ??= {}) })
+    errors[repo] = await intakeRepo({ repo, rule, requireCurrentHead: repoPolicy.mivoRequireNonAdminApproval, queue, clientFor, shadow, now, events, openPrs, laneState: (laneStates[repo] ??= {}) })
   }
   return { events, errors, openPrs }
 }
@@ -113,7 +124,7 @@ function pinnedAfter(prev) {
   return [...(prev.pinnedAfter ?? [])]
 }
 
-async function intakeRepo({ repo, rule, queue, clientFor, shadow, now, events, openPrs, laneState }) {
+async function intakeRepo({ repo, rule, requireCurrentHead, queue, clientFor, shadow, now, events, openPrs, laneState }) {
   const client = clientFor(repo)
   let list
   try {
@@ -145,7 +156,7 @@ async function intakeRepo({ repo, rule, queue, clientFor, shadow, now, events, o
     const bypass = !hasLabel(pr, rule.label)
     const actor = bypass
       ? await toMaintainerBypassVerdict({ facts, pr, repo })
-      : await toLabelActorVerdict({ facts, label: rule.label, actors: rule.labelActors })
+      : await toLabelActorVerdict({ facts, label: rule.label, actors: rule.labelActors, currentPr: requireCurrentHead ? pr : undefined })
     if (!actor.ok) {
       if (actor.readFailed) errors.push({ pr: pr.number, text: `#${pr.number} ${actor.reason}` })
       else events.push({ type: 'auto_intake_skipped', repo, pr: pr.number, reason: actor.reason })

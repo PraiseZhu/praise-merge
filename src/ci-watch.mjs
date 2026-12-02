@@ -55,8 +55,12 @@ export function classifyBranchCi(run, verdict) {
   return { state: 'green' }
 }
 
-async function toBranchCiState({ client, repo, branch, sha, toCheckVerdict }) {
-  const run = (await client.request('GET', `/repos/${repo}/actions/workflows/ci.yml/runs?branch=${encodeURIComponent(branch)}&event=push&head_sha=${sha}&per_page=1`)).workflow_runs?.[0]
+export async function readBranchCiRun({ client, repo, branch, sha, workflow = 'ci.yml' }) {
+  return (await client.request('GET', `/repos/${repo}/actions/workflows/${workflow}/runs?branch=${encodeURIComponent(branch)}&event=push&head_sha=${sha}&per_page=1`)).workflow_runs?.[0]
+}
+
+async function toBranchCiState({ client, repo, branch, sha, toCheckVerdict, workflow }) {
+  const run = await readBranchCiRun({ client, repo, branch, sha, workflow })
   const verdict = toCiRunHold(run) ? null : await toCheckVerdict({ client, repo, sha })
   return classifyBranchCi(run, verdict)
 }
@@ -102,7 +106,7 @@ const isFailedForCause = (ci) => ci.state === 'red' && (!('conclusion' in ci) ||
 // 返回 { sha, pr, author, certain }：pr 没有对应的 PR 时是 null；author 是 PR 作者，没有 PR 时是提交的 GitHub 作者账号，都没有是 null。
 // 读分支头提交、读提交关联的 PR 失败、超时或应答异常会抛错，由 withRedCause 接住（cause 记 null）。
 // budget：可选的中止信号，整轮巡检找弄红它的 PR 的总限时（CAUSE_ROUND_TIMEOUT_MS），和每一步自己的限时同时生效。
-export async function findRedCause({ client, repo, branch, sha, toCheckVerdict, walkTimeoutMs = CAUSE_WALK_TIMEOUT_MS, pullsTimeoutMs = CAUSE_PULLS_TIMEOUT_MS, budget }) {
+export async function findRedCause({ client, repo, branch, sha, toCheckVerdict, workflow, walkTimeoutMs = CAUSE_WALK_TIMEOUT_MS, pullsTimeoutMs = CAUSE_PULLS_TIMEOUT_MS, budget }) {
   const toLimit = (ms) => (budget ? AbortSignal.any([AbortSignal.timeout(ms), budget]) : AbortSignal.timeout(ms))
   const walker = withSignal(client, toLimit(walkTimeoutMs))
   const readCommit = async (ref) => {
@@ -119,7 +123,7 @@ export async function findRedCause({ client, repo, branch, sha, toCheckVerdict, 
     if (!parent || seen.has(parent)) break
     seen.add(parent)
     try {
-      const ci = await toBranchCiState({ client: walker, repo, branch, sha: parent, toCheckVerdict })
+      const ci = await toBranchCiState({ client: walker, repo, branch, sha: parent, toCheckVerdict, workflow })
       if (ci.state === 'green') {
         certain = true
         break
@@ -140,7 +144,7 @@ export async function findRedCause({ client, repo, branch, sha, toCheckVerdict, 
 
 // 给红灯事件补上弄红它的 PR。查不到（读 GitHub 失败、超时、应答异常）不挡红灯：cause 记 null（飞书转给兜底收件人），另记一条 ci_watch_failed（只进日志）。
 // budget：整轮的总限时信号（见 CAUSE_ROUND_TIMEOUT_MS），由车道每轮建一个、main 和各集成分支共用；timeouts：{ walkTimeoutMs, pullsTimeoutMs }，测试用
-export async function withRedCause({ client, repo, events, toCheckVerdict, budget, timeouts = {} }) {
+export async function withRedCause({ client, repo, events, toCheckVerdict, workflow, budget, timeouts = {} }) {
   const out = []
   for (const ev of events) {
     if (!RED_EVENT_TYPES.has(ev.type)) {
@@ -148,7 +152,7 @@ export async function withRedCause({ client, repo, events, toCheckVerdict, budge
       continue
     }
     try {
-      out.push({ ...ev, cause: await findRedCause({ client, repo, branch: ev.branch, sha: ev.head, toCheckVerdict, budget, ...timeouts }) })
+      out.push({ ...ev, cause: await findRedCause({ client, repo, branch: ev.branch, sha: ev.head, toCheckVerdict, workflow, budget, ...timeouts }) })
     } catch (err) {
       out.push({ ...ev, cause: null }, { type: 'ci_watch_failed', repo, branch: ev.branch, reason: `${ev.branch} 查弄红它的 PR 失败（${err.message}）` })
     }

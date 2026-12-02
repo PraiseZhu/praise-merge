@@ -59,7 +59,8 @@ test('#24 README 写明授权不绑定改动、GPT 单审和 e2e 绑定改动，
 
 test('#30 SC6 示例 policy 只有 Mivo 且带 auto_intake；README 写明伙伴只合 Mivo、bot PR 自动接单条件、巡检入口', () => {
   const policy = toPolicy(JSON.parse(readFileSync(join(root, 'config/policy.example.json'), 'utf8')))
-  assert.deepEqual(Object.keys(policy.repos), ['xindong/mivo-canvas-plugin'])
+  assert.deepEqual(Object.keys(policy.repos), ['xindong/mivo-canvas-plugin', 'xindong/cindy-mivo-plugin'])
+  assert.ok(Object.values(policy.repos).every((repo) => repo.lane === 'mivo' && repo.autoIntake))
   assert.deepEqual(policy.defaults, {})
   assert.deepEqual(policy.repos['xindong/mivo-canvas-plugin'].autoIntake, { authors: ['praise-qa[bot]', 'PraiseZhu', 'huangkexin-commits', 'shaoshenze-rgb', 'zhanxinyi-lab'], label: 'review:merge-ready', bases: ['main', 'integration/*'], labelActors: ['praisebuild[bot]', 'PraiseZhu'], orderLineAuthors: ['PraiseZhu'] })
   const readme = readFileSync(join(root, 'README.md'), 'utf8')

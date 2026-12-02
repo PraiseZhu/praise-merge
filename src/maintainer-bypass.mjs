@@ -2,7 +2,6 @@
 // 只有审查机的明确通知 + 当前 head 成功检查才替代标签；普通成功检查不能替代标签。
 import { AUTHOR, MIVO_INTEGRATION_REVIEW_CHECK, MIVO_INTEGRATION_BRANCH } from './policy.mjs'
 
-const REPO = 'xindong/mivo-canvas-plugin'
 const REVIEW_BOT = 'praisebuild[bot]'
 const REVIEW_APP_ID = 15368
 const isReviewBot = (user) => user?.login === REVIEW_BOT && user.type === 'Bot'
@@ -31,7 +30,7 @@ function isBypassIssue(issue, repo, number) {
 export async function toMaintainerBypassVerdict({ facts, pr, repo }) {
   const deny = (reason, readFailed = false) => ({ ok: false, reason: `auto_intake_maintainer_bypass: ${reason}`, readFailed })
   // 当前 Mivo 车道允许的作者中，只有 PraiseZhu 是维护者。通知不扩大作者名单或其他仓的权限。
-  if (repo !== REPO || pr.user?.login !== AUTHOR) return deny('不是 Mivo 维护者 PR')
+  if (pr.user?.login !== AUTHOR) return deny('不是 Mivo 维护者 PR')
   const context = MIVO_INTEGRATION_BRANCH.test(pr.base?.ref ?? '') ? MIVO_INTEGRATION_REVIEW_CHECK : 'review-pr'
   try {
     const check = (await facts.checkStates(pr.head.sha)).get(context)

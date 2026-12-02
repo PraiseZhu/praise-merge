@@ -5,7 +5,7 @@
 // ci_watch_failed（#48）：CI 红灯监视读 GitHub 失败，只进日志，不在这里
 export const WAKE_TYPES = new Set([
   'auto_intake', 'auto_intake_failed', 'auto_intake_recovered', 'merged', 'enqueued', 'dequeued', 'expired', 'rejected', 'closed', 'blocked_by_dependency',
-  'merge_refused', 'merge_order_invalid', 'merge_order_blocked', 'lane_frozen', 'lane_paused', 'lane_resumed', 'health_alert', 'request_rejected',
+  'merge_refused', 'merge_blocked', 'mivo_author_permission_unknown', 'merge_order_invalid', 'merge_order_blocked', 'lane_frozen', 'lane_paused', 'lane_resumed', 'health_alert', 'request_rejected',
   'main_ci_red', 'integration_ci_red', 'integration_ci_recovered',
 ])
 
