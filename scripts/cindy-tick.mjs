@@ -19,6 +19,7 @@ import { RED_EVENT_TYPES } from '../src/ci-watch.mjs'
 import { toAppConfig } from '../src/policy.mjs'
 import { FEISHU_API, openFeishuSender } from '../src/feishu.mjs'
 import { sendRedNotices, toFeishuNote, toRedNoticePlan, toRoundFailure } from '../src/red-notice.mjs'
+import { PAUSE_REMINDER_TYPE, sendPauseReminders, toPauseFeishuNote, toPauseRoundFailure } from '../src/pause-notice.mjs'
 import { selectStateDir, createStore } from '../src/queue.mjs'
 
 const PROTOCOL = 'cindy-script/1'
@@ -72,10 +73,10 @@ function runTickOnce(env) {
   }
 }
 
-// CI 变红（#48）：脚本已用飞书「Mivo」机器人发过，给伙伴的消息里写明每条的结果，伙伴只在会话里转告
-// feishu：notifyCiRed 的返回值，每个收件人一条（发给了哪个 GitHub 账号、发没发出去、没通知到谁，#53）；这一轮没有红灯时不传
+// CI 变红（#48）与车道暂停超时（#64）：脚本已用飞书「Mivo」机器人发过，给伙伴的消息里写明每条的结果，伙伴在会话里转告（暂停超时还通知带 notify_session 的 lead）
+// feishu：notifyCiRed / notifyPauseReminders 的返回值汇总；这一轮没有要发飞书的事件时不传
 export function toPartnerMessage(lines, { shadow, feishu = null }) {
-  const notes = (feishu ?? []).map(toFeishuNote)
+  const notes = (feishu ?? []).map((item) => (item.kind === 'pause_reminder' ? toPauseFeishuNote(item) : toFeishuNote(item)))
   return [
     `praise-merge 事件（${lines.length} 条${shadow ? '，影子模式' : ''}）`,
     '```jsonl',
@@ -86,34 +87,43 @@ export function toPartnerMessage(lines, { shadow, feishu = null }) {
   ].join('\n')
 }
 
-// CI 红灯事件逐条用飞书「Mivo」机器人发私聊（#48）。发给谁（#53）：弄红它的 PR 作者、集成分支负责人（事件里的 cause、owners），
-// GitHub 账号按 feishu.roster_files 的名册对到公司邮箱；没通知到的才转给 feishu.to_email（用户）。规则见 src/red-notice.mjs。
-// 只在这一轮有红灯时调用：读 app.json 的 feishu 段、读名册文件、读 Mini 钥匙串里的应用密钥、发飞书。
-// 结果每个收件人一条，只有分支、GitHub 账号、状态和原因码，没有邮箱。准备阶段就失败（没配置、读不到密钥、取不到 token、查人失败）时
-// 每条红灯记一条，写明本该通知哪些账号（toRoundFailure）。
-// 测试用环境变量：PRAISE_MERGE_FEISHU_SECRET_CMD（JSON 数组形式的读密钥命令）、PRAISE_MERGE_FEISHU_API（飞书接口地址）
-export async function notifyCiRed({ env, red, fetchFn = fetch }) {
-  const each = (code) => toRoundFailure(red, code)
-  let feishu
+function readFeishuConfig(env) {
   try {
     const configDir = env.PRAISE_MERGE_CONFIG || join(root, 'config')
-    feishu = toAppConfig(JSON.parse(readFileSync(join(configDir, 'app.json'), 'utf8'))).feishu
+    const feishu = toAppConfig(JSON.parse(readFileSync(join(configDir, 'app.json'), 'utf8'))).feishu
+    return feishu ? { feishu, error: null } : { feishu: null, error: 'not-configured' }
   } catch {
-    return each('config-unreadable')
+    return { feishu: null, error: 'config-unreadable' }
   }
-  if (!feishu) return each('not-configured')
-  const rosterTexts = readRosterTexts(feishu.rosterFiles)
-  const plans = red.map((ev) => toRedNoticePlan(ev, { rosterTexts }))
+}
+
+// 同轮飞书统一发送（#48、#53、#64）：CI 红灯与车道暂停超时共享一次配置读取、一次钥匙串读取、一次 openFeishuSender
+//（单轮共用同一份 FEISHU_TOTAL_TIMEOUT_MS 预算，token 只换一次、邮箱一次查完去重），避免同轮并存两类事件时预算翻倍。
+// 测试用环境变量：PRAISE_MERGE_FEISHU_SECRET_CMD（JSON 数组形式的读密钥命令）、PRAISE_MERGE_FEISHU_API（飞书接口地址）
+export async function notifyFeishu({ env, red = [], reminders = [], fetchFn = fetch, totalTimeoutMs } = {}) {
+  if (red.length === 0 && reminders.length === 0) return null
+  const failAll = (code) => [...toRoundFailure(red, code), ...toPauseRoundFailure(reminders, code)]
+  const { feishu, error } = readFeishuConfig(env)
+  if (error) return failAll(error)
+  const plans = red.length ? red.map((ev) => toRedNoticePlan(ev, { rosterTexts: readRosterTexts(feishu.rosterFiles) })) : []
   const sender = await openFeishuSender({
     fetchFn,
     apiBase: env.PRAISE_MERGE_FEISHU_API || FEISHU_API,
     appId: feishu.appId,
     appSecret: readKeychainSecret(env, feishu),
     emails: [...plans.flatMap((plan) => plan.direct.map((target) => target.email)), feishu.toEmail],
+    ...(totalTimeoutMs !== undefined ? { totalTimeoutMs } : {}),
   })
-  if (sender.error) return each(sender.error)
-  return sendRedNotices({ red, plans, sender, fallbackEmail: feishu.toEmail })
+  if (sender.error) return failAll(sender.error)
+  return [
+    ...(red.length ? await sendRedNotices({ red, plans, sender, fallbackEmail: feishu.toEmail }) : []),
+    ...(reminders.length ? await sendPauseReminders({ reminders, sender, toEmail: feishu.toEmail }) : []),
+  ]
 }
+
+// 兼容既有单独调用入口：薄包装到同轮统一的 notifyFeishu
+export const notifyCiRed = ({ env, red, fetchFn = fetch }) => notifyFeishu({ env, red, fetchFn })
+export const notifyPauseReminders = ({ env, reminders, fetchFn = fetch }) => notifyFeishu({ env, reminders, fetchFn })
 
 // 名册正文：读得到的文件各算一份。读不到的跳过；一份都读不到时通知对象全部按「名册读不到」转给兜底收件人
 function readRosterTexts(files) {
@@ -153,9 +163,11 @@ async function main() {
   const lines = [...toEventLines(round.result?.events), ...toEventLines(alerts)]
   const summary = { ok: round.ok, shadow: round.result?.shadow ?? null, disabled: round.result?.disabled ?? false, events: round.result?.events?.length ?? 0, wake: lines.length, error: round.error ?? null }
 
-  // CI 变红先发飞书（#48），结果写进本轮结果和给伙伴的消息；没有红灯时不读配置、不读钥匙串、不发请求
-  const red = lines.map((line) => JSON.parse(line)).filter((ev) => RED_EVENT_TYPES.has(ev.type))
-  const feishu = red.length ? await notifyCiRed({ env, red }) : null
+  // CI 变红（#48）与车道暂停超时（#64）同轮共用一次飞书发送器，结果写进本轮结果和给伙伴的消息；两类都没有时不读配置、不读钥匙串、不发请求
+  const parsed = lines.map((line) => JSON.parse(line))
+  const red = parsed.filter((ev) => RED_EVENT_TYPES.has(ev.type))
+  const pauseReminders = parsed.filter((ev) => ev.type === PAUSE_REMINDER_TYPE)
+  const feishu = red.length || pauseReminders.length ? await notifyFeishu({ env, red, reminders: pauseReminders }) : null
   if (feishu) summary.feishu = feishu
 
   if (lines.length > 0) {

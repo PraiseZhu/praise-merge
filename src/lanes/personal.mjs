@@ -1,4 +1,5 @@
 // 个人仓车道：同一仓一次只动一个 PR。合并后等 base 分支 CI 出结论再合下一个；base 红了就冻结车道。
+import { isCheckRunCompleted } from '../facts.mjs'
 import { selectLaneGates, toGateFailures } from '../gates/index.mjs'
 import { GitHubError } from '../github.mjs'
 
@@ -70,8 +71,8 @@ async function toBaseVerdict(client, repo, { sha, since }, now) {
   const runs = data.check_runs ?? []
   const status = await client.request('GET', `/repos/${repo}/commits/${sha}/status`)
   const statuses = status.statuses ?? []
-  if (runs.some((r) => r.status === 'completed' && FAILING.has(r.conclusion)) || statuses.some((s) => FAILING.has(s.state))) return 'failure'
-  if (runs.some((r) => r.status !== 'completed') || statuses.some((s) => s.state === 'pending')) return 'pending'
+  if (runs.some((r) => isCheckRunCompleted(r) && FAILING.has(r.conclusion)) || statuses.some((s) => FAILING.has(s.state))) return 'failure'
+  if (runs.some((r) => !isCheckRunCompleted(r)) || statuses.some((s) => s.state === 'pending')) return 'pending'
   if (runs.length === 0 && statuses.length === 0 && now - since < NO_CI_GRACE_MS) return 'pending'
   return 'success'
 }
