@@ -13,13 +13,14 @@
 // 这个窗口关不死（对 App 单开 strict 会让别人被拦下的 PR 显示 BEHIND，审查机当成状态变化反复重审，2026-11-06 试过已撤）。
 // 所以本轮钉住 CI 已成功的那个分支头提交，BEHIND 时的落后判断对着它比；合并后核对父提交是不是它，不是就冻结车道。
 // 依赖顺序由 tick 保证（依赖没 merged 就不会走到这里），所以有依赖的 PR 要等前一个真正合进去才处理。
-import { createFacts } from '../facts.mjs'
+import { createFacts, isCheckRunCompleted } from '../facts.mjs'
 import { toMaintainerBypassVerdict } from '../maintainer-bypass.mjs'
 import { MIVO_INTEGRATION_MERGE_METHOD, MIVO_INTEGRATION_REVIEW_CHECK, toAuthorMismatch } from '../policy.mjs'
 import { toLabelActorVerdict, toLabelMissing } from '../auto-intake.mjs'
 import { toRequiredChecksVerdict } from '../mivo-required.mjs'
 import { GitHubError } from '../github.mjs'
 import { CAUSE_ROUND_TIMEOUT_MS, classifyBranchCi, toCiRunHold, toMainRedEvents, watchIntegrationBranches, withRedCause } from '../ci-watch.mjs'
+import { PAUSE_REMIND_MS, PAUSE_REMINDER_TYPE, lookupNotifySessions } from '../pause-notice.mjs'
 
 const PR_QUERY = 'query($owner:String!,$name:String!,$number:Int!,$branch:String!){repository(owner:$owner,name:$name){pullRequest(number:$number){id mergeStateStatus mergeQueueEntry{state}} mergeQueue(branch:$branch){id}}}'
 const ENQUEUE = 'mutation($id:ID!,$oid:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$oid}){mergeQueueEntry{id state}}}'
@@ -42,7 +43,7 @@ export default {
   // 集成分支的这几项在处理到它的 PR 时按分支各查一次，见 toIntegrationTarget。
   // CI 红灯监视（#48）：先看在用的集成分支（main 暂停时也照看），main 真红时另发 main_ci_red；判定见 src/ci-watch.mjs
   // 红灯事件带上弄红它的 PR（#53）：main 的在这里补（withRedCause），集成分支的在 watchIntegrationBranches 里补
-  async beforeItems({ repo, laneState, client, repoPolicy, openPrs }) {
+  async beforeItems({ repo, laneState, client, now = Date.now(), repoPolicy, openPrs, pending = [], stateDir = null }) {
     delete laneState.checkedBaseShas
     // 找弄红它的 PR 这一轮总共的限时：集成分支和 main 共用一个，同一轮红了好几个分支也不会累加过巡检上限
     const causeBudget = AbortSignal.timeout(CAUSE_ROUND_TIMEOUT_MS)
@@ -54,8 +55,30 @@ export default {
       return { stopLane: true, events: [...watched, { type: 'lane_frozen', repo, reason: required.reason }] }
     }
     const pause = (reason, red = []) => {
-      const events = laneState.paused === reason ? [] : [{ type: 'lane_paused', repo, reason }]
-      laneState.paused = reason
+      const events = []
+      if (laneState.paused !== reason) {
+        events.push({ type: 'lane_paused', repo, reason })
+        laneState.paused = reason
+        laneState.pausedSince = new Date(now).toISOString()
+        delete laneState.pauseReminded
+      } else if (!laneState.pausedSince || Number.isNaN(Date.parse(laneState.pausedSince))) {
+        // 兼容升级前落盘的 lanes.json（只有 paused 字符串）：从本轮起重新计时
+        laneState.pausedSince = new Date(now).toISOString()
+        delete laneState.pauseReminded
+      }
+      if (!laneState.pauseReminded && now - Date.parse(laneState.pausedSince) > PAUSE_REMIND_MS) {
+        laneState.pauseReminded = true
+        const prs = [...new Set(pending.map((it) => it.number))].sort((a, b) => a - b)
+        const notifySessions = lookupNotifySessions({ stateDir, repo, pending })
+        events.push({
+          type: PAUSE_REMINDER_TYPE,
+          repo,
+          reason,
+          since: laneState.pausedSince,
+          prs,
+          ...(notifySessions.length ? { notifySessions } : {}),
+        })
+      }
       return { stopLane: true, events: [...watched, ...events, ...red] }
     }
     const mainSha = (await client.request('GET', `/repos/${repo}/branches/${MAIN}`)).commit.sha
@@ -70,6 +93,8 @@ export default {
     toMainRedEvents({ repo, laneState, sha: mainSha, ci })
     const events = laneState.paused ? [{ type: 'lane_resumed', repo }] : []
     delete laneState.paused
+    delete laneState.pausedSince
+    delete laneState.pauseReminded
     laneState.checkedMainSha = mainSha
     return { events: [...watched, ...events] }
   },
@@ -208,7 +233,7 @@ async function toCheckVerdict({ client, repo, sha }) {
   // 一个算数的 check run 都没有：暂停原因照旧写 no_check_runs；commit status 仍要看，明确失败时 CI 红灯监视要报
   verdict.empty = latest.size === 0 && unknown.size === 0
   for (const run of latest.values()) {
-    if (run.status !== 'completed') verdict.unfinished.push(`${run.name}=${run.status}`)
+    if (!isCheckRunCompleted(run)) verdict.unfinished.push(`${run.name}=${run.status}`)
     else if (!GREEN_CONCLUSIONS.has(run.conclusion)) verdict.failed.push(`${run.name}=${run.conclusion}`)
   }
   if ((combined.total_count ?? 0) > 0 && combined.state !== 'success') {
