@@ -12,6 +12,7 @@ import { isCheckRunCompleted } from '../src/facts.mjs'
 import { toEventLines } from '../src/events.mjs'
 import { toPauseReminderText } from '../src/feishu.mjs'
 import { PAUSE_REMIND_MS, PAUSE_REMINDER_TYPE, lookupNotifySessions } from '../src/pause-notice.mjs'
+import { notifyFeishu } from '../scripts/cindy-tick.mjs'
 import { makeTempDir, makeEnv, makeWorld, makePr, seedItem, makePrivateKey, REPO } from './helpers/fake-github.mjs'
 import {
   MIVO, MIVO_MAIN, MIVO_HEAD, MIVO_INT, MIVO_INT_SHA, MIVO_CHECKS,
@@ -407,6 +408,80 @@ test('#64 SC4 脚本入口：未配 feishu 或读不到密钥时记原因码且�
     assert.deepEqual(noCred.summary.feishu, [{ kind: 'pause_reminder', repo: MIVO, to: null, status: 'failed', code: 'no-credential' }])
     assert.equal(calls.length, 0)
   })
+})
+
+test('#64 SC4 同轮同时有 integration_ci_red 与 lane_pause_reminder：只读一次钥匙串、只开一次飞书发送器、共用单一总超时预算', async () => {
+  const redEv = {
+    type: 'integration_ci_red',
+    repo: MIVO,
+    branch: MIVO_INT,
+    head: MIVO_INT_SHA,
+    reason: 'integration/x 99999999 verify=failure（在用的 PR：#1）',
+    cause: { sha: MIVO_INT_SHA, pr: 77, author: 'alice', certain: true },
+    owners: ['alice'],
+  }
+  const pauseEv = {
+    type: PAUSE_REMINDER_TYPE,
+    repo: MIVO,
+    reason: 'main_checks_not_green: 840a527b verify=in_progress',
+    since: '2026-12-07T06:19:00.000Z',
+    prs: [3146, 3147],
+    notifySessions: [{ session: LEAD_A, prs: [3146, 3147] }],
+  }
+  const rosterDir = makeTempDir()
+  const rosterFile = join(rosterDir, 'README.md')
+  writeFileSync(rosterFile, '| [@alice](https://github.com/alice) | Alice | alice@example.invalid | dev |\n')
+  const countFile = join(makeTempDir(), 'keychain-count')
+  const countingSecretCmd = JSON.stringify([
+    process.execPath, '-e',
+    `const fs=require('fs'),f=${JSON.stringify(countFile)};fs.writeFileSync(f,String((fs.existsSync(f)?Number(fs.readFileSync(f,'utf8')):0)+1));process.stdout.write(${JSON.stringify(SECRET)})`,
+  ])
+  const configDir = writeAppConfig({ feishu: { ...FEISHU, roster_files: [rosterFile] } })
+
+  await withFeishuServer(async ({ api, calls }) => {
+    const { message, summary } = await runCindyTick({
+      events: [redEv, pauseEv],
+      extraEnv: { PRAISE_MERGE_CONFIG: configDir, PRAISE_MERGE_FEISHU_API: api, PRAISE_MERGE_FEISHU_SECRET_CMD: countingSecretCmd },
+    })
+    assert.equal(Number(readFileSync(countFile, 'utf8')), 1, '钥匙串只读一次')
+    assert.equal(calls.filter((c) => c.path.endsWith('/tenant_access_token/internal')).length, 1, 'token 只换一次')
+    assert.equal(calls.filter((c) => c.path.includes('/batch_get_id')).length, 1, 'open_id 只查一次')
+    const sends = calls.filter((c) => c.path.includes('/im/v1/messages'))
+    assert.equal(sends.length, 2)
+    assert.deepEqual(sends.map((s) => s.body.receive_id), ['ou_alice', 'ou_user'])
+    assert.deepEqual(summary.feishu, [
+      { branch: MIVO_INT, to: 'alice', status: 'sent' },
+      { kind: 'pause_reminder', repo: MIVO, to: null, status: 'sent' },
+    ])
+    assert.match(message, /飞书（Mivo 机器人）已发给 @alice：integration\/x CI 变红。/)
+    assert.match(message, /飞书（Mivo 机器人）已发给用户：xindong\/mivo-canvas-plugin 车道暂停超时。/)
+    for (const text of [message, JSON.stringify(summary)]) assert.ok(![EMAIL, 'alice@example.invalid', SECRET].some((s) => text.includes(s)))
+  })
+
+  // 飞书挂起时两类事件在同一个 totalTimeoutMs 内一并记 timeout，不翻倍等待也不重复读钥匙串
+  const hangCountFile = join(makeTempDir(), 'hang-count')
+  const hangSecretCmd = JSON.stringify([
+    process.execPath, '-e',
+    `const fs=require('fs'),f=${JSON.stringify(hangCountFile)};fs.writeFileSync(f,String((fs.existsSync(f)?Number(fs.readFileSync(f,'utf8')):0)+1));process.stdout.write(${JSON.stringify(SECRET)})`,
+  ])
+  const hangingFetch = (_url, init) => new Promise((_, reject) => {
+    const keep = setTimeout(() => {}, 60_000)
+    init.signal.addEventListener('abort', () => { clearTimeout(keep); reject(init.signal.reason) })
+  })
+  const start = Date.now()
+  const results = await notifyFeishu({
+    env: { PRAISE_MERGE_CONFIG: configDir, PRAISE_MERGE_FEISHU_API: 'https://feishu.test', PRAISE_MERGE_FEISHU_SECRET_CMD: hangSecretCmd },
+    red: [redEv],
+    reminders: [pauseEv],
+    fetchFn: hangingFetch,
+    totalTimeoutMs: 60,
+  })
+  assert.ok(Date.now() - start < 500, '共用单一总超时，不翻倍等待')
+  assert.equal(Number(readFileSync(hangCountFile, 'utf8')), 1, '挂起场景下钥匙串也只读一次')
+  assert.deepEqual(results, [
+    { branch: MIVO_INT, to: null, status: 'failed', code: 'timeout', targets: ['alice'] },
+    { kind: 'pause_reminder', repo: MIVO, to: null, status: 'failed', code: 'timeout' },
+  ])
 })
 
 // ---------- SC5：文档与实现一致 ----------
