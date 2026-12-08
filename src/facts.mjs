@@ -35,6 +35,17 @@ export function createFacts({ client, repo, number }) {
     // PR 自身的改动（相对 merge base），用来算 patch-id
     prDiff: () => once('diff', () => client.request('GET', `/repos/${repo}/pulls/${number}`, null, { accept: 'application/vnd.github.diff' })),
     repoInfo: () => once('repo', () => client.request('GET', `/repos/${repo}`)),
+    collaboratorPermission: (login) => once('permission:' + login, () => client.request('GET', '/repos/' + repo + '/collaborators/' + encodeURIComponent(login) + '/permission')),
+    reviews: () => once('reviews', async () => {
+      const reviews = []
+      for (let page = 1; page <= 10; page++) {
+        const batch = await client.request('GET', '/repos/' + repo + '/pulls/' + number + '/reviews?per_page=100&page=' + page)
+        if (!Array.isArray(batch)) throw new Error('审查列表无效')
+        reviews.push(...batch)
+        if (batch.length < 100) return reviews
+      }
+      throw new Error('审查列表超过读取上限')
+    }),
     // 指定提交上按名字取最新一次结果：check run 用 name，commit status 用 context
     checkStates: (sha) => once(`checks:${sha}`, async () => {
       const states = new Map()

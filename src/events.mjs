@@ -6,7 +6,7 @@
 // lane_pause_reminder（#64）：同一车道同一原因暂停超过 30 分钟发一次，巡检脚本复用飞书「Mivo」机器人发给用户，伙伴再通知带 notify_session 的 lead
 export const WAKE_TYPES = new Set([
   'auto_intake', 'auto_intake_failed', 'auto_intake_recovered', 'merged', 'enqueued', 'dequeued', 'expired', 'rejected', 'closed', 'blocked_by_dependency',
-  'merge_refused', 'merge_order_invalid', 'merge_order_blocked', 'lane_frozen', 'lane_paused', 'lane_pause_reminder', 'lane_resumed', 'health_alert', 'request_rejected',
+  'merge_refused', 'merge_blocked', 'mivo_author_permission_unknown', 'merge_order_invalid', 'merge_order_blocked', 'lane_frozen', 'lane_paused', 'lane_pause_reminder', 'lane_resumed', 'health_alert', 'request_rejected',
   'main_ci_red', 'integration_ci_red', 'integration_ci_recovered',
 ])
 

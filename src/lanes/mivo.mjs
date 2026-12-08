@@ -15,11 +15,12 @@
 // 依赖顺序由 tick 保证（依赖没 merged 就不会走到这里），所以有依赖的 PR 要等前一个真正合进去才处理。
 import { createFacts, isCheckRunCompleted } from '../facts.mjs'
 import { toMaintainerBypassVerdict } from '../maintainer-bypass.mjs'
-import { MIVO_INTEGRATION_MERGE_METHOD, MIVO_INTEGRATION_REVIEW_CHECK, toAuthorMismatch } from '../policy.mjs'
+import { MIVO_INTEGRATION_MERGE_METHOD, MIVO_INTEGRATION_REVIEW_CHECK, toAuthorMismatch, toMivoBaseMismatch } from '../policy.mjs'
 import { toLabelActorVerdict, toLabelMissing } from '../auto-intake.mjs'
 import { toRequiredChecksVerdict } from '../mivo-required.mjs'
+import { toMivoApprovalVerdict } from '../mivo-approval.mjs'
 import { GitHubError } from '../github.mjs'
-import { CAUSE_ROUND_TIMEOUT_MS, classifyBranchCi, toCiRunHold, toMainRedEvents, watchIntegrationBranches, withRedCause } from '../ci-watch.mjs'
+import { CAUSE_ROUND_TIMEOUT_MS, classifyBranchCi, readBranchCiRun, toCiRunHold, toMainRedEvents, watchIntegrationBranches, withRedCause } from '../ci-watch.mjs'
 import { PAUSE_REMIND_MS, PAUSE_REMINDER_TYPE, lookupNotifySessions } from '../pause-notice.mjs'
 
 const PR_QUERY = 'query($owner:String!,$name:String!,$number:Int!,$branch:String!){repository(owner:$owner,name:$name){pullRequest(number:$number){id mergeStateStatus mergeQueueEntry{state}} mergeQueue(branch:$branch){id}}}'
@@ -47,8 +48,9 @@ export default {
     delete laneState.checkedBaseShas
     // 找弄红它的 PR 这一轮总共的限时：集成分支和 main 共用一个，同一轮红了好几个分支也不会累加过巡检上限
     const causeBudget = AbortSignal.timeout(CAUSE_ROUND_TIMEOUT_MS)
-    const mainRed = (sha, ci) => withRedCause({ client, repo, toCheckVerdict, budget: causeBudget, events: toMainRedEvents({ repo, laneState, sha, ci }) })
-    const watched = await watchIntegrationBranches({ repo, client, laneState, toCheckVerdict, openPrs, causeBudget })
+    const workflow = repoPolicy.mivoCiWorkflow
+    const mainRed = (sha, ci) => withRedCause({ client, repo, toCheckVerdict, workflow, budget: causeBudget, events: toMainRedEvents({ repo, laneState, sha, ci }) })
+    const watched = repoPolicy.mivoIntegration === false ? [] : await watchIntegrationBranches({ repo, client, laneState, toCheckVerdict, openPrs, causeBudget })
     const required = await toRequiredChecksVerdict({ client, repo, repoPolicy, branch: MAIN })
     if (!required.ok) {
       laneState.frozen = { reason: required.reason, at: new Date().toISOString() }
@@ -82,8 +84,7 @@ export default {
       return { stopLane: true, events: [...watched, ...events, ...red] }
     }
     const mainSha = (await client.request('GET', `/repos/${repo}/branches/${MAIN}`)).commit.sha
-    const runs = await client.request('GET', `/repos/${repo}/actions/workflows/ci.yml/runs?branch=${MAIN}&event=push&head_sha=${mainSha}&per_page=1`)
-    const latest = runs.workflow_runs?.[0]
+    const latest = await readBranchCiRun({ client, repo, branch: MAIN, sha: mainSha, workflow })
     const ciHold = toCiRunHold(latest)
     const verdict = ciHold ? null : await toCheckVerdict({ client, repo, sha: mainSha })
     const ci = classifyBranchCi(latest, verdict)
@@ -106,8 +107,14 @@ export default {
     if (pr.state !== 'open') return { status: 'closed', reason: `pr_${pr.state}` }
     const head = pr.head.sha
     if (!item.seenHeads.includes(head)) item.seenHeads.push(head)
+    const approvalRequired = repoPolicy.mivoRequireNonAdminApproval
+    if (approvalRequired && item.mergeBlocked?.head === head) return { reason: item.mergeBlocked.reason }
     // 授权时的目标分支；#20 之前入队的条目没有记录，那时只收 main
     const base = item.base ?? MAIN
+    if (repoPolicy.mivoIntegration === false) {
+      const mismatch = toMivoBaseMismatch(repoPolicy, pr.base?.ref, item.repo) ?? toMivoBaseMismatch(repoPolicy, base, item.repo)
+      if (mismatch) return { reason: mismatch }
+    }
     // 授权后 PR 被改到别的分支：不按新分支去查规则（新分支可能根本不在规则集里），直接不合
     if (base !== MAIN && pr.base.ref !== base) return { reason: `base: 期望 ${base}，实际 ${pr.base.ref}` }
 
@@ -129,35 +136,49 @@ export default {
     }
     if (target.hold) return { reason: target.hold }
 
-    const actor = await toAutoIntakeActorVerdict(item, pr, facts)
+    const actor = await toAutoIntakeActorVerdict(item, pr, facts, approvalRequired)
     // 读不到标签操作者记在条目上，本轮最后和接单出错一起决定叫不叫醒伙伴（见 auto-intake.mjs settleAutoIntakeErrors）
     if (actor?.readFailed) item.autoIntakeReadError = actor.reason
     else delete item.autoIntakeReadError
-    const failures = await toMivoFailures({ item, pr, gql, base, repoPolicy: target.policy, facts, actor })
-    if (failures.length) return { reason: failures.join(' | ') }
+    const approval = approvalRequired ? await toMivoApprovalVerdict({ facts, pr, repo: item.repo }) : null
+    const allowedBlocked = approval?.admin && !mergeQueue
+    const failures = await toMivoFailures({ item, pr, gql, base, repoPolicy: target.policy, facts, actor, allowedBlocked })
+    if (approval?.reason) failures.push(approval.reason)
+    const events = toPermissionEvents(item, approval, head)
+    if (failures.length) return { reason: failures.join(' | '), events }
 
-    if (mergeQueue) {
-      if (item.autoIntakeBypassHead) {
-        const changed = await readPrChangeBeforeWrite({ item, base, head, client })
-        if (changed) return { reason: changed }
-      }
-      return toEnqueue({ item, gql, head, client, shadow })
-    }
+    const verifyApproval = approvalRequired ? async (freshPr, freshFacts) => {
+      const fresh = await toMivoApprovalVerdict({ facts: freshFacts, pr: freshPr, repo: item.repo })
+      events.push(...toPermissionEvents(item, fresh, head))
+      if (allowedBlocked && gql.mergeStateStatus === 'BLOCKED' && !fresh.admin) return fresh.reason ?? '作者不再是可免批准的 admin，需重查 GitHub 合并状态'
+      return fresh.reason
+    } : null
 
-    const baseSha = target.sha
-    if (!baseSha) return { stopLane: true, reason: 'main_not_checked: 本轮没有确认 main 的 CI，跳过' }
-    // GitHub 判定能直接合（CLEAN）就直接合，不因落后目标分支先追：落后但 GitHub 不要求同步时，追分支只会让 CI 和审查机白跑一遍
-    if (gql.mergeStateStatus === 'CLEAN') return toDirectMerge({ item, head, base, baseSha, mergeMethod: target.policy.mergeMethod, laneState, client, shadow })
-    // 走到这里只剩 BEHIND（门禁只放行 CLEAN 和 BEHIND）：开了 strict 的分支要求先同步。对着钉住的分支头比落后数
-    const behind = await facts.behindBy(baseSha, head)
-    if (behind > 0) return toUpdateBranch({ item, head, base, behind, client, shadow })
-    // BEHIND 但对钉住的提交不落后，说明分支在本轮检查后又前进了，下一轮重判。
-    // 只有 main 的钉住提交是整条车道共用的，所以只有 main 前进才停整条车道
-    return { stopLane: base === MAIN, reason: `merge_state: BEHIND（${base} 已越过本轮检查的 ${baseSha.slice(0, 8)}），下一轮重判` }
+    const result = await writeMivo({ item, gql, head, base, baseSha: target.sha, mergeQueue, mergeMethod: target.policy.mergeMethod, laneState, facts, client, shadow, verifyApproval })
+    return events.length ? { ...result, events: [...events, ...(result.events ?? [])] } : result
   },
 }
 
 // helpers
+
+async function writeMivo({ item, gql, head, base, baseSha, mergeQueue, mergeMethod, laneState, facts, client, shadow, verifyApproval }) {
+  const recheck = () => readPrChangeBeforeWrite({ item, base, head, client, verifyApproval })
+  if (mergeQueue) {
+    const changed = item.autoIntakeBypassHead || verifyApproval ? await recheck() : null
+    return changed ? { reason: changed } : toEnqueue({ item, gql, head, client, shadow })
+  }
+  if (!baseSha) return { stopLane: true, reason: 'main_not_checked: 本轮没有确认 main 的 CI，跳过' }
+  if (gql.mergeStateStatus !== 'BEHIND') {
+    const changed = await recheck()
+    return changed ? { reason: changed } : toDirectMerge({ item, head, base, baseSha, mergeMethod, laneState, client, shadow, recordBlock: Boolean(verifyApproval) })
+  }
+  const behind = await facts.behindBy(baseSha, head)
+  if (behind > 0) {
+    const changed = await recheck()
+    return changed ? { reason: changed } : toUpdateBranch({ item, head, base, behind, client, shadow })
+  }
+  return { stopLane: base === MAIN, reason: `merge_state: BEHIND（${base} 已越过本轮检查的 ${baseSha.slice(0, 8)}），下一轮重判` }
+}
 
 // 集成分支：按这个分支自己的生效规则比对必需检查（改松就冻结车道，和 main 一样），分支头未满足全绿规则（和 main 同一条规则）就留在队列。
 // 集成分支不绿只挡合进它的 PR，不暂停整条车道：main 的 PR 照常合。
@@ -174,8 +195,7 @@ async function toIntegrationTarget({ repo, branch, repoPolicy, laneState, client
     if (err instanceof GitHubError && err.status === 404) return { hold: `base_branch_missing: ${branch} 不存在` }
     throw err
   }
-  const runs = await client.request('GET', `/repos/${repo}/actions/workflows/ci.yml/runs?branch=${encodeURIComponent(branch)}&event=push&head_sha=${sha}&per_page=1`)
-  const latest = runs.workflow_runs?.[0]
+  const latest = await readBranchCiRun({ client, repo, branch, sha })
   const ciHold = toCiRunHold(latest)
   if (ciHold) return { hold: `base_ci_not_success: ${branch} ${sha.slice(0, 8)} ${ciHold}` }
   const notGreen = await toNotGreenChecks({ client, repo, sha })
@@ -276,7 +296,7 @@ async function readAllPages(client, path, field) {
 // 写请求之前不走 facts 缓存重读 PR：从快照到写之间（要读规则、分支头、CI、检查），PR 可能被改到别的分支或换了 head，
 // 而合并接口只锁 head（sha）、update-branch 只锁 expected_head_sha，都锁不住目标分支。影子模式也先复核，判断和真合并一致。
 // 重读到写请求之间仍有极短窗口，GitHub 没有锁 base 的参数，关不死。
-async function readPrChangeBeforeWrite({ item, base, head, client }) {
+async function readPrChangeBeforeWrite({ item, base, head, client, verifyApproval }) {
   const pr = await client.request('GET', `/repos/${item.repo}/pulls/${item.number}`)
   const changes = []
   if (pr.state !== 'open') changes.push(`state 期望 open，实际 ${pr.state}`)
@@ -287,9 +307,19 @@ async function readPrChangeBeforeWrite({ item, base, head, client }) {
   // 自动接单的条目：门禁检查后标签被审查机摘掉，也不写
   const labelMissing = toLabelMissing(item, pr)
   if (labelMissing) changes.push(labelMissing)
+  const facts = createFacts({ client, repo: item.repo, number: item.number })
   if (item.autoIntakeBypassHead && changes.length === 0) {
-    const verdict = await toMaintainerBypassVerdict({ facts: createFacts({ client, repo: item.repo, number: item.number }), pr, repo: item.repo })
+    const verdict = await toMaintainerBypassVerdict({ facts, pr, repo: item.repo })
     if (!verdict.ok) changes.push(verdict.reason)
+  }
+  if (verifyApproval && changes.length === 0) {
+    if (item.autoIntakeLabel && !item.autoIntakeBypassHead) {
+      const actor = await toAutoIntakeActorVerdict(item, pr, facts, true)
+      if (actor && !actor.ok) changes.push(actor.reason)
+      if (actor?.readFailed) item.autoIntakeReadError = actor.reason
+    }
+    const reason = await verifyApproval(pr, facts)
+    if (reason) changes.push(reason)
   }
   return changes.length ? `pr_changed_before_write: ${changes.join('；')}` : null
 }
@@ -308,8 +338,6 @@ async function toEnqueue({ item, gql, head, client, shadow }) {
 // 追目标分支会换 head：CI 和审查机都要在新 head 上重跑，下一轮门禁按新 head 重新判断。
 // update-branch 总是并入 PR 自己的目标分支，集成分支 PR 追的是集成分支，不是 main
 async function toUpdateBranch({ item, head, base, behind, client, shadow }) {
-  const changed = await readPrChangeBeforeWrite({ item, base, head, client })
-  if (changed) return { reason: changed }
   const reason = `up_to_date: 落后 ${base} ${behind} 个提交`
   if (shadow) {
     const events = item.shadowLoggedHead === `update:${head}` ? [] : [{ type: 'would_update_branch', repo: item.repo, pr: item.number, head }]
@@ -320,18 +348,24 @@ async function toUpdateBranch({ item, head, base, behind, client, shadow }) {
   return { stopLane: true, reason: `update_branch_requested | ${reason}`, events: [{ type: 'update_branch', repo: item.repo, pr: item.number, head }] }
 }
 
-async function toDirectMerge({ item, head, base, baseSha, mergeMethod, laneState, client, shadow }) {
-  const changed = await readPrChangeBeforeWrite({ item, base, head, client })
-  if (changed) return { reason: changed }
+async function toDirectMerge({ item, head, base, baseSha, mergeMethod, laneState, client, shadow, recordBlock }) {
   if (shadow) {
     const events = item.shadowLoggedHead === head ? [] : [{ type: 'would_merge', repo: item.repo, pr: item.number, head }]
     item.shadowLoggedHead = head
     return { stopLane: true, reason: 'shadow_would_merge', events }
   }
   let res
+  const block = (detail) => {
+    const reason = 'merge_blocked: ' + detail
+    item.mergeBlocked = { head, reason }
+    return { status: 'merge_blocked', stopLane: true, reason, events: [{ type: 'merge_blocked', repo: item.repo, pr: item.number, head, reason }] }
+  }
   try {
     res = await client.request('PUT', `/repos/${item.repo}/pulls/${item.number}/merge`, { sha: head, merge_method: mergeMethod })
+    if (recordBlock && res?.merged === false) return block(res.message || 'GitHub 未合并该 PR')
+    if (recordBlock && (res?.merged !== true || !res.sha)) throw new Error('GitHub 没有返回明确的合并结果')
   } catch (err) {
+    if (recordBlock && err instanceof GitHubError && isRuleRefusal(err)) return block(err.detail || err.message)
     if (err instanceof GitHubError && [405, 409, 422].includes(err.status)) {
       return { stopLane: true, reason: `merge_refused: ${err.message}`, events: [{ type: 'merge_refused', repo: item.repo, pr: item.number, reason: err.message }] }
     }
@@ -363,16 +397,30 @@ async function toDirectMerge({ item, head, base, baseSha, mergeMethod, laneState
 }
 
 // 自动接单按接单时的路径重验：维护者放行绑定授权 head，普通路径要求可信标签。
-async function toAutoIntakeActorVerdict(item, pr, facts) {
+async function toAutoIntakeActorVerdict(item, pr, facts, requireCurrentHead) {
   if (item.autoIntakeBypassHead) {
     if (item.autoIntakeBypassHead !== pr.head.sha || item.headShaAtAuth !== pr.head.sha) return { ok: false, reason: 'auto_intake_maintainer_bypass: head 与接单授权时不一致' }
     return toMaintainerBypassVerdict({ facts, pr, repo: item.repo })
   }
   if (!item.autoIntakeLabel || toLabelMissing(item, pr)) return null
-  return toLabelActorVerdict({ facts, label: item.autoIntakeLabel, actors: item.autoIntakeLabelActors })
+  return toLabelActorVerdict({ facts, label: item.autoIntakeLabel, actors: item.autoIntakeLabelActors, currentPr: requireCurrentHead ? pr : undefined })
 }
 
-async function toMivoFailures({ item, pr, gql, base, repoPolicy, facts, actor }) {
+function isRuleRefusal(err) {
+  if (err.status === 405) return true
+  return [403, 422].includes(err.status) && /(?:GH006|GH013|rule|protect|review|approval|approving|thread|CodeQL|code quality|code scanning|required status check)/i.test(err.detail ?? '')
+}
+
+function toPermissionEvents(item, approval, head) {
+  if (!approval) return []
+  const reason = approval.permissionReason
+  const notice = reason && head + '|' + reason
+  if (notice === item.permissionNotice) return []
+  item.permissionNotice = notice
+  return notice ? [{ type: 'mivo_author_permission_unknown', repo: item.repo, pr: item.number, head, reason }] : []
+}
+
+async function toMivoFailures({ item, pr, gql, base, repoPolicy, facts, actor, allowedBlocked }) {
   const failures = []
   const authorMismatch = toAuthorMismatch('mivo', pr.user?.login)
   if (authorMismatch) failures.push(`author: ${authorMismatch}`)
@@ -385,6 +433,13 @@ async function toMivoFailures({ item, pr, gql, base, repoPolicy, facts, actor })
   const states = await facts.checkStates(pr.head.sha)
   const bad = repoPolicy.requiredChecks.flatMap((context) => {
     const s = states.get(context)
+    const statusCreator = repoPolicy.statusCreators?.get(context)
+    if (statusCreator !== undefined) {
+      const status = s?.kind === 'status' ? s : s?.shadowedStatus
+      if (!status?.passed) return [`${context}=${status?.state ?? 'missing'}`]
+      if (status.creator !== statusCreator) return [`${context}: 提交状态写入方不是 ${statusCreator}`]
+      return []
+    }
     if (!s?.passed) return [`${context}=${s?.state ?? 'missing'}`]
     if (repoPolicy.integrationId !== null && (s.kind !== 'check' || s.appId !== repoPolicy.integrationId)) return [`${context}: 写入方不是 integration ${repoPolicy.integrationId}`]
     return []
@@ -394,6 +449,6 @@ async function toMivoFailures({ item, pr, gql, base, repoPolicy, facts, actor })
   if (open > 0) failures.push(`threads_resolved: 未解决讨论 ${open} 条`)
   // mergeStateStatus 按调用者计算，这里是 App 自己看到的值
   // BEHIND 留给后面追目标分支（开了 strict 的分支上，落后的 PR 是 BEHIND 而不是 CLEAN）
-  if (!['CLEAN', 'BEHIND'].includes(gql.mergeStateStatus)) failures.push(`merge_state: ${gql.mergeStateStatus}`)
+  if (!['CLEAN', 'BEHIND'].includes(gql.mergeStateStatus) && !(allowedBlocked && gql.mergeStateStatus === 'BLOCKED')) failures.push(`merge_state: ${gql.mergeStateStatus}`)
   return failures
 }

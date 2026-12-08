@@ -29,7 +29,14 @@ export const MIVO_INTEGRATION_REVIEW_CHECK = 'review-pr (integration)'
 // squash 会丢掉同步 main 时的祖先关系（#1840），merge 不会；规则集允许 squash 和 merge
 export const MIVO_INTEGRATION_MERGE_METHOD = 'merge'
 
-export const isMivoBase = (ref) => ref === 'main' || MIVO_INTEGRATION_BRANCH.test(ref ?? '')
+export const isMivoBase = (ref, mivoIntegration = true) => ref === 'main' || (mivoIntegration && MIVO_INTEGRATION_BRANCH.test(ref ?? ''))
+
+export function toMivoBaseMismatch(repoPolicy, ref, repo) {
+  if (isMivoBase(ref, repoPolicy.mivoIntegration)) return null
+  return repoPolicy.mivoIntegration === false
+    ? `${repo}: base 期望 main，实际 ${ref}`
+    : `base 期望 ${MIVO_ACCEPTED_BASES}，实际 ${ref}`
+}
 
 // auto_intake.base 里的通配：全部集成分支（#42：合进集成分支的本人 PR 和 bot PR 也自动接单）
 export const MIVO_INTEGRATION_WILDCARD = 'integration/*'
@@ -67,16 +74,33 @@ export function toPolicy(raw) {
     if (!MERGE_METHODS.has(mergeMethod)) throw new Error(`${name}.merge_method 不支持: ${mergeMethod}`)
     const integrationId = entry.checks_integration_id ?? null
     if (integrationId !== null && !Number.isInteger(integrationId)) throw new Error(`${name}.checks_integration_id 应为整数`)
-    const autoIntake = entry.auto_intake === undefined ? null : toAutoIntake(name, entry)
+    const mivoIntegration = entry.mivo_integration === undefined ? true : entry.mivo_integration
+    if (typeof mivoIntegration !== 'boolean' || (entry.lane !== 'mivo' && entry.mivo_integration !== undefined)) throw new Error(`${name}.mivo_integration 仅用于 mivo 车道，应为布尔值`)
+    const mivoCiWorkflow = entry.mivo_ci_workflow === undefined ? 'ci.yml' : entry.mivo_ci_workflow
+    if (typeof mivoCiWorkflow !== 'string' || !/^[\w.-]+\.ya?ml$/.test(mivoCiWorkflow) || (entry.lane !== 'mivo' && entry.mivo_ci_workflow !== undefined)) throw new Error(`${name}.mivo_ci_workflow 仅用于 mivo 车道，应为 workflow 文件名`)
+    const autoIntake = entry.auto_intake === undefined ? null : toAutoIntake(name, entry, mivoIntegration)
     const parsed = { name, lane: entry.lane, requiredChecks: allChecks ? ALL_CHECKS : entry.required_checks.map(String), e2e, mergeMethod, integrationId, autoIntake }
+    const mivoRequireNonAdminApproval = entry.mivo_require_non_admin_approval === undefined ? false : entry.mivo_require_non_admin_approval
+    if (typeof mivoRequireNonAdminApproval !== 'boolean' || (entry.lane !== 'mivo' && entry.mivo_require_non_admin_approval !== undefined)) throw new Error(name + '.mivo_require_non_admin_approval 仅用于 mivo 车道，应为布尔值')
+    if (entry.lane === 'mivo') Object.assign(parsed, { mivoIntegration, mivoCiWorkflow, mivoRequireNonAdminApproval })
+    if (entry.checks_status_creators !== undefined) parsed.statusCreators = toStatusCreators(name, entry)
     if (wildcard) defaults[owner] = parsed
     else repos[key] = parsed
   }
   return { repos, defaults }
 }
 
+function toStatusCreators(name, entry) {
+  const raw = entry.checks_status_creators
+  if (entry.lane !== 'mivo' || !raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`${name}.checks_status_creators 仅用于 mivo 车道，应为对象`)
+  for (const [context, login] of Object.entries(raw)) {
+    if (!entry.required_checks.includes(context) || typeof login !== 'string' || !login.trim()) throw new Error(`${name}.checks_status_creators.${context} 应为必需检查对应的非空 GitHub 账号`)
+  }
+  return new Map(Object.entries(raw))
+}
+
 // auto_intake：每轮自动接单的条件（见 src/auto-intake.mjs）。只能写在 mivo 车道的逐仓条目上（通配条目只能是 personal，也就写不了）
-function toAutoIntake(name, entry) {
+function toAutoIntake(name, entry, mivoIntegration) {
   const raw = entry.auto_intake
   if (entry.lane !== 'mivo') throw new Error(`${name}.auto_intake 只能写在 lane 为 mivo 的条目上，实际 lane ${entry.lane}`)
   if (!raw || typeof raw !== 'object') throw new Error(`${name}.auto_intake 应为对象`)
@@ -89,8 +113,9 @@ function toAutoIntake(name, entry) {
   const bases = Array.isArray(raw.base) ? raw.base : [raw.base]
   // git 分支名不能带 * ? [，除了 integration/* 这一个通配写法，带这些字符的都按写错拒收
   // 用下标找：漏写 base（[undefined]）时 find 会返回 undefined，被当成「没有写错的项」放过去
-  const bad = bases.findIndex((b) => b !== MIVO_INTEGRATION_WILDCARD && (typeof b !== 'string' || /[*?[]/.test(b) || !isMivoBase(b)))
-  if (bases.length === 0 || bad !== -1) throw new Error(`${name}.auto_intake.base 应为 ${MIVO_ACCEPTED_BASES}，实际 ${bases.length === 0 ? '[]' : String(bases[bad])}`)
+  const expected = mivoIntegration ? MIVO_ACCEPTED_BASES : 'main'
+  const bad = bases.findIndex((b) => !(mivoIntegration && b === MIVO_INTEGRATION_WILDCARD) && (typeof b !== 'string' || !isMivoBase(b, mivoIntegration) || /[*?[]/.test(b)))
+  if (bases.length === 0 || bad !== -1) throw new Error(`${name}.auto_intake.base 应为 ${expected}，实际 ${bases.length === 0 ? '[]' : String(bases[bad])}`)
   // 标签必须是这些账号挂的（审查机 praisebuild[bot]，写入关闭时退回 PraiseZhu）：只有 Triage 权限的人挂标签不能触发 App 合并
   const actors = raw.label_actors
   if (!Array.isArray(actors) || actors.length === 0 || actors.some((login) => typeof login !== 'string' || !login.trim())) throw new Error(`${name}.auto_intake.label_actors 至少一项，且每项是非空字符串`)

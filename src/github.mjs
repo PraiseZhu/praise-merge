@@ -8,6 +8,7 @@ export class GitHubError extends Error {
     this.method = method
     this.path = path
     this.status = status
+    this.detail = detail
   }
 }
 
@@ -44,7 +45,15 @@ export function createClient({ getToken, fetchImpl = fetch, baseUrl = 'https://a
     if (res.ok && !accept.endsWith('json')) return text
     let data = null
     try { data = text ? JSON.parse(text) : null } catch { data = null }
-    if (!res.ok) throw new GitHubError(method, path, res.status, typeof data?.message === 'string' ? data.message.slice(0, 200) : '')
+    if (!res.ok) {
+      const message = typeof data?.message === 'string' ? data.message : ''
+      const err = new GitHubError(method, path, res.status, message.slice(0, 200))
+      if (method === 'PUT' && path.endsWith('/merge') && Array.isArray(data?.errors)) {
+        const details = data.errors.map((error) => typeof error === 'string' ? error : error?.message).filter(Boolean)
+        err.detail = [message, ...details].filter(Boolean).join('；').slice(0, 1500)
+      } else if (method === 'PUT' && path.endsWith('/merge')) err.detail = message.slice(0, 1500)
+      throw err
+    }
     return data
   }
 

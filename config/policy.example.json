@@ -31,6 +31,29 @@
           "PraiseZhu"
         ]
       }
+    },
+    "xindong/cindy-mivo-plugin": {
+      "lane": "mivo",
+      "mivo_integration": false,
+      "mivo_ci_workflow": "checks.yml",
+      "mivo_require_non_admin_approval": true,
+      "merge_method": "squash",
+      "required_checks": ["mivo-policy", "mivo-verify", "review-pr"],
+      "checks_integration_id": 15368,
+      "checks_status_creators": { "mivo-policy": "github-actions[bot]" },
+      "auto_intake": {
+        "authors": [
+          "praise-qa[bot]",
+          "PraiseZhu",
+          "huangkexin-commits",
+          "shaoshenze-rgb",
+          "zhanxinyi-lab"
+        ],
+        "label": "mivo-review:merge-ready",
+        "base": "main",
+        "label_actors": ["praisebuild[bot]"],
+        "order_line_authors": ["PraiseZhu"]
+      }
     }
   }
 }
