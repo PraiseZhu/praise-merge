@@ -18,9 +18,10 @@
 
 ## 2. 提交触发机制（手动）
 
-**唯一触发方式**：用户喊「提交代码 github」走 `commit-github` skill，或按本仓 PR 流程提交。
-
-**触发词**：`提交代码`、`提交项目`、`提交所有项目`、`commit`、`git commit`
+**唯一触发方式**（全部手动触发，按场景区分）：
+- 当前仓本地提交（不自动 push）：喊 `提交代码`、`提交项目`、`commit`、`git commit`
+- 当前仓提交并推送到 GitHub：喊 `提交代码 github`、`commit github`、`提交 github`（走 `commit-github` skill）或按本仓 PR 流程提交
+- 显式批量提交全部 `Project*/`（默认先 dry-run，不自动 push）：喊 `提交所有项目`
 
 **不存在以下机制**（已明确删除）：
 - ❌ Stop hook 自动提交
@@ -101,11 +102,11 @@
 | 误删 commit | `git reflog` 找回 hash → `git reset --hard <hash>` |
 | 主分支被破坏 | macOS Time Machine 回滚整个 `.git` 目录（若开启）或 `git reflog` 找回 |
 
-## 11. EOD 行为说明
+## 11. 跨机自动同步行为说明
 
-每日跨机同步（`m4-pro`「工作台同步管家」）**不会自动 commit 本项目**（旧日终收尾流程已退役）。它仅做：
-- 工作区清理（清缓存、调试文件）
-- Checkpoint 生成（写到 `~/.claude/history/checkpoints/`）
-- 日报、审计、知识收割
+每日跨机同步（`m4-pro`「工作台同步管家」）**不会自动 commit 本项目**（旧日终收尾流程已退役）。它对本仓仅做：
+- 干净且位于 `main` 时执行 `git pull --ff-only` 快进拉齐
+- 工作区存在未提交改动或处于 feature 分支时自动跳过，完整保留本地现场
+- 跨机同步非 Git 工作台文档与四端共享配置
 
-如果 EOD 时本项目还有 dirty，是预期行为 — 等你手动喊"提交代码"。
+如果自动同步时本项目还有 dirty，属于预期行为 — 等你手动喊「提交代码」或「提交代码 github」。
