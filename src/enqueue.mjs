@@ -61,6 +61,7 @@ export async function enqueueRequest({ store, policy, clientFor, request, now = 
         authorizationText: request.authorization_text,
         sessionId: request.session_id,
         sessionTitle: request.session_title ?? null,
+        ...(typeof request.notify_session === 'string' && request.notify_session.trim() ? { notifySession: request.notify_session.trim() } : {}),
         headShaAtAuth: pr.headShaAtAuth,
         seenHeads: [...new Set([...(prev?.seenHeads ?? []), pr.headShaAtAuth])],
         enqueuedAt: prev?.enqueuedAt ?? stamp,

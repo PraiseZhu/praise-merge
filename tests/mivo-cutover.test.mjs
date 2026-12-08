@@ -5,12 +5,14 @@ import { enqueueRequest } from '../src/enqueue.mjs'
 import { createClient } from '../src/github.mjs'
 import { createStore } from '../src/queue.mjs'
 import { toEventLines } from '../src/events.mjs'
-import { toPolicy } from '../src/policy.mjs'
+import { toPauseReminderText } from '../src/feishu.mjs'
+import { PAUSE_REMIND_MS, PAUSE_REMINDER_TYPE } from '../src/pause-notice.mjs'
+import { selectRepoPolicy, toPolicy } from '../src/policy.mjs'
 import { SCHEMA } from '../src/request.mjs'
 import { runTick } from '../src/tick.mjs'
 import { loadLanes } from '../src/lanes/index.mjs'
 import { makeTempDir } from './helpers/fake-github.mjs'
-import { createFakeMivo, labeledEvent, makeIntegrationWorld, makeMivoWorld, MIVO, MIVO_MAIN, MIVO_HEAD, MIVO_INT } from './helpers/fake-mivo.mjs'
+import { ACTIONS_APP, createFakeMivo, greenBranchChecks, labeledEvent, makeIntegrationWorld, makeMivoWorld, MIVO, MIVO_MAIN, MIVO_HEAD, MIVO_INT, PUSH_SUITE } from './helpers/fake-mivo.mjs'
 
 const NEW_REPO = 'xindong/cindy-mivo-plugin'
 const READY = 'mivo-review:merge-ready'
@@ -35,9 +37,10 @@ async function fixture({ legacy = makeIntegrationWorld(), next = makeMivoWorld({
   return { legacy, next, oldFake, newFake, clientFor: (repo) => clients.get(repo), store: createStore(makeTempDir()), policy: toPolicy(EXAMPLE), lanes: await loadLanes() }
 }
 
-function request(env, pairs) {
+function request(env, pairs, extra = {}) {
   return enqueueRequest({ ...env, request: {
-    schema: SCHEMA, session_id: 's1', authorized_at: new Date().toISOString(), authorization_text: '合并',
+    schema: SCHEMA, session_id: 's1', authorized_at: new Date(env.now ?? Date.now()).toISOString(), authorization_text: '合并',
+    ...extra,
     prs: pairs.map(([repo, number]) => ({ repo, number, head_sha_at_auth: MIVO_HEAD })),
   } })
 }
@@ -338,4 +341,81 @@ for (const repoOfNotice of [NEW_REPO, MIVO]) test(`#60 SC4 维护者放行仅接
     assert.deepEqual(env.newFake.writes(), [])
     assert.ok(result.events.some((event) => event.repo === NEW_REPO && event.reason?.includes('没有审查机的受保护路径维护者自动放行通知')))
   }
+})
+
+const newOnlyPolicy = () => toPolicy({ repos: { [NEW_REPO]: EXAMPLE.repos[NEW_REPO] } })
+
+test('#60 切仓移出老仓后：老仓 PR 手动进队失败并报 repo_not_in_policy', async () => {
+  const env = await fixture()
+  env.policy = newOnlyPolicy()
+  assert.equal(selectRepoPolicy(env.policy, MIVO), null)
+  const result = await request(env, [[MIVO, 1]])
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.accepted, [])
+  assert.deepEqual(result.rejected, [{ id: `${MIVO}#1`, reason: 'repo_not_in_policy' }])
+  assert.deepEqual(env.store.loadQueue().items, [])
+  assert.deepEqual(env.oldFake.calls, [])
+})
+
+test('#60 切仓移出老仓后：队列里已有的老仓条目在下一轮 tick 被拒绝且不合并', async () => {
+  const env = await fixture()
+  const enqueued = await request(env, [[MIVO, 1]])
+  assert.deepEqual(enqueued.accepted, [`${MIVO}#1`])
+  const callsBeforeCutover = env.oldFake.calls.length
+  env.policy = newOnlyPolicy()
+  const tick = await runTick(env)
+  assert.equal(env.store.loadQueue().items[0].status, 'rejected')
+  assert.equal(env.store.loadQueue().items[0].reason, 'repo_not_in_policy')
+  assert.ok(tick.events.some((ev) => ev.type === 'rejected' && ev.repo === MIVO && ev.pr === 1 && ev.reason === 'repo_not_in_policy'))
+  assert.deepEqual(env.oldFake.writes(), [])
+  assert.equal(env.oldFake.calls.length, callsBeforeCutover)
+})
+
+test('#60 #64 新仓正常进队，暂停超 30 分钟触发 lane_pause_reminder，脏 check run 按结论放行', async () => {
+  const t0 = Date.UTC(2026, 11, 7, 12, 0, 0)
+  const leadSession = 'dev::lead-new-repo'
+  const env = await fixture()
+  env.policy = newOnlyPolicy()
+  const enqueued = await request({ ...env, now: t0 }, [[NEW_REPO, 1]], { notify_session: leadSession })
+  assert.deepEqual(enqueued.accepted, [`${NEW_REPO}#1`])
+  assert.deepEqual(enqueued.rejected, [])
+  assert.equal(env.store.loadQueue().items[0].notifySession, leadSession)
+
+  env.next.branchChecks[MIVO_MAIN] = [
+    ...greenBranchChecks(),
+    { id: 950, name: 'mivo-verify', status: 'in_progress', conclusion: null, completed_at: null, app: ACTIONS_APP, check_suite: { id: PUSH_SUITE } },
+  ]
+  const wakeEvents = (events) => events.filter((ev) => ev.type !== 'auto_intake_skipped')
+  const r0 = await runTick({ ...env, now: t0 })
+  assert.deepEqual(wakeEvents(r0.events).map((ev) => ev.type), ['lane_paused'])
+  assert.equal(wakeEvents(r0.events)[0].repo, NEW_REPO)
+  assert.deepEqual(env.newFake.writes(), [])
+
+  assert.deepEqual(wakeEvents((await runTick({ ...env, now: t0 + PAUSE_REMIND_MS })).events), [])
+
+  const r31 = await runTick({ ...env, now: t0 + PAUSE_REMIND_MS + 1000 })
+  const r31Wake = wakeEvents(r31.events)
+  assert.deepEqual(r31Wake, [{
+    type: PAUSE_REMINDER_TYPE,
+    repo: NEW_REPO,
+    reason: 'main_checks_not_green: aaaaaaaa mivo-verify=in_progress',
+    since: new Date(t0).toISOString(),
+    prs: [1],
+    notifySessions: [{ session: leadSession, prs: [1] }],
+  }])
+  const lines = toEventLines(r31.events)
+  assert.equal(lines.length, 1)
+  assert.equal(JSON.parse(lines[0]).repo, NEW_REPO)
+  assert.match(toPauseReminderText(r31Wake[0]), new RegExp(`合并车道暂停超时：${NEW_REPO}`))
+
+  // 脏 check run（status=in_progress 但有 conclusion=success 与有效 completed_at）对新仓 main 与 PR 必需检查均生效
+  env.next.branchChecks[MIVO_MAIN] = [
+    ...greenBranchChecks(),
+    { id: 950, name: 'mivo-verify', status: 'in_progress', conclusion: 'success', completed_at: '2026-12-07T12:31:30Z', app: ACTIONS_APP, check_suite: { id: PUSH_SUITE } },
+  ]
+  env.next.checks[0] = { ...env.next.checks[0], status: 'in_progress', conclusion: 'success', completed_at: '2026-12-07T12:31:30Z' }
+  const resumed = await runTick({ ...env, now: t0 + PAUSE_REMIND_MS + 60_000 })
+  assert.ok(resumed.events.some((ev) => ev.type === 'lane_resumed' && ev.repo === NEW_REPO))
+  assert.equal(env.store.loadQueue().items[0].status, 'merged')
+  assert.deepEqual(env.newFake.writes().map((call) => [call.path, call.body.merge_method]), [[`/repos/${NEW_REPO}/pulls/1/merge`, 'squash']])
 })
