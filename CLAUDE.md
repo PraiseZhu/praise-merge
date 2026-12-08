@@ -65,7 +65,7 @@ Project PraiseMerge/
 详见 `VERSIONING.md`。
 
 **核心约定**：
-- 提交触发：手动喊"提交代码"/"commit" → `commit-projects` skill
+- 提交触发：手动喊「提交代码 github」走 `commit-github` skill，或按本仓 PR 流程提交
 - 分支策略：`main` 为主分支
 - Push 策略：日常本地优先，push 到远端是独立决策；首次建仓例外由 init 脚本自动 push（见 VERSIONING.md §6）
 
