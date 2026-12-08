@@ -19,7 +19,7 @@ bin/praise-merge unfreeze <owner/repo>         # base CI 红了以后人工确�
 
 配置目录：`--config <dir>` 或 `$PRAISE_MERGE_CONFIG`，默认本仓 `config/`。需要 `app.json` 和 `policy.json`，示例见 `config/*.example.json`。真实配置和私钥不进仓库。
 
-状态目录：`$PRAISE_MERGE_STATE`，默认 `~/.local/state/praise-merge/`，不要放在 Syncthing 同步目录里。
+状态目录：`$PRAISE_MERGE_STATE`，默认 `~/.local/state/praise-merge/`，不要放在跨机同步目录里。
 
 ## 合并请求
 
@@ -86,7 +86,7 @@ skill「合并」生成这份请求，交给 Mini 上的合并伙伴：
 
 ```sh
 bin/praise-merge attest --repo PraiseZhu/project-keel --pr 12 --head <审查实际看的 40 位 SHA> \
-  --kind gpt-review --result pass --by gpt-5.5
+  --kind gpt-review --result pass --by gpt-6.2-sol
 ```
 
 - `attest` 是仅有的调用 `gh` 的地方，用的是调用者本机的 PraiseZhu 登录（证据门禁只认 PraiseZhu 写的证据），不碰 App 私钥。合入后补关 issue 的 `scripts/close-linked-issues.mjs`（见 docs/operations.md「合入后通知发起合并的会话」）2026-11-21 起改用 App 令牌（#55），App 为此加了 Issues 读写。合并本身只用 App 令牌。
