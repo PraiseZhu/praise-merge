@@ -23,6 +23,8 @@ const PUSHED_AT = '2026-11-07T00:00:05Z'
 const MEMBER = 'huangkexin-commits'
 const CHECKS = ['mivo-policy', 'mivo-verify', 'review-pr']
 const EXAMPLE = JSON.parse(readFileSync(new URL('../config/policy.example.json', import.meta.url), 'utf8'))
+// 新仓示例名单只有 PraiseZhu（2026-12-08 用户定，同事以后再加）。非 admin 门禁的用例模拟「以后把同事加进新仓名单」。
+const withNewRepoAuthors = (authors) => toPolicy({ ...EXAMPLE, repos: { ...EXAMPLE.repos, [NEW_REPO]: { ...EXAMPLE.repos[NEW_REPO], auto_intake: { ...EXAMPLE.repos[NEW_REPO].auto_intake, authors } } } })
 
 async function fixture({ legacy = makeIntegrationWorld(), next = makeMivoWorld({ mergeQueue: null }) } = {}) {
   next.rules = [{ type: 'required_status_checks', parameters: { required_status_checks: CHECKS.map((context) => ({ context, integration_id: 15368 })) } }]
@@ -48,7 +50,8 @@ function request(env, pairs, extra = {}) {
 test('#60 SC5 示例配置能通过校验且新老规则分开', () => {
   const { repos } = toPolicy(EXAMPLE)
   assert.deepEqual(repos[NEW_REPO].requiredChecks, CHECKS)
-  assert.deepEqual(repos[NEW_REPO].autoIntake.authors, repos[MIVO].autoIntake.authors)
+  assert.deepEqual(repos[NEW_REPO].autoIntake.authors, ['PraiseZhu'])
+  assert.deepEqual(repos[MIVO].autoIntake.authors, ['praise-qa[bot]', 'PraiseZhu', MEMBER, 'shaoshenze-rgb', 'zhanxinyi-lab'])
   assert.equal(repos[NEW_REPO].autoIntake.label, READY)
   assert.deepEqual(repos[NEW_REPO].autoIntake.labelActors, [PRAISE_BUILD])
   assert.equal(repos[NEW_REPO].mivoRequireNonAdminApproval, true)
@@ -133,6 +136,7 @@ test('#60 SC3、SC8 新仓只自动接 main 上由 PraiseBuild 打标签的 PR�
 })
 
 function withReadyLabels(env, { login = MEMBER, approvalActor = ACTIONS_BOT, approvalEventId = 10, intakeEventId = 20 } = {}) {
+  if (login !== 'PraiseZhu') env.policy = withNewRepoAuthors(['PraiseZhu', login])
   const pr = env.next.prs[1]
   Object.assign(pr.rest, { user: { login }, body: '合并顺序：无', head: { sha: MIVO_HEAD, ref: 'feature/test', repo: { full_name: NEW_REPO } }, labels: [{ name: READY }] })
   pr.events = [labeledEvent(READY, PRAISE_BUILD, intakeEventId)]
@@ -142,6 +146,18 @@ function withReadyLabels(env, { login = MEMBER, approvalActor = ACTIONS_BOT, app
   }
   return pr
 }
+
+test('新仓按示例配置只自动接 PraiseZhu 的 PR：同事的 PR 标签齐全也不自动入队', async () => {
+  const env = await fixture()
+  withReadyLabels(env)
+  env.policy = toPolicy(EXAMPLE)
+  await runTick(env)
+  assert.deepEqual(env.store.loadQueue().items, [])
+  assert.deepEqual(env.newFake.writes(), [])
+  env.next.prs[1].rest.user = { login: 'PraiseZhu' }
+  await runTick(env)
+  assert.equal(env.store.loadQueue().items[0].status, 'merged')
+})
 
 for (const [role, login, approvalActor] of [['admin', 'PraiseZhu', null], ['非 admin', MEMBER, ACTIONS_BOT]]) {
   test('#60 SC8 接单标签过时：' + role + ' 不入队，刷新后才合', async () => {

@@ -42,13 +42,7 @@
       "checks_integration_id": 15368,
       "checks_status_creators": { "mivo-policy": "github-actions[bot]" },
       "auto_intake": {
-        "authors": [
-          "praise-qa[bot]",
-          "PraiseZhu",
-          "huangkexin-commits",
-          "shaoshenze-rgb",
-          "zhanxinyi-lab"
-        ],
+        "authors": ["PraiseZhu"],
         "label": "mivo-review:merge-ready",
         "base": "main",
         "label_actors": ["praisebuild[bot]"],
