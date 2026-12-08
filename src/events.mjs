@@ -3,14 +3,16 @@
 // auto_intake：自动接了一个 bot PR（每个 PR 每次接单一条）；auto_intake_failed / auto_intake_recovered：自动接单出错开始（或原因变了）/ 恢复
 // main_ci_red / integration_ci_red（#48）：main 或在用的集成分支当前提交 CI 变红，巡检脚本发飞书给该负责的人（#53），伙伴在会话里转告；integration_ci_recovered：集成分支转绿
 // ci_watch_failed（#48）：CI 红灯监视读 GitHub 失败，只进日志，不在这里
+// lane_pause_reminder（#64）：同一车道同一原因暂停超过 30 分钟发一次，巡检脚本复用飞书「Mivo」机器人发给用户，伙伴再通知带 notify_session 的 lead
 export const WAKE_TYPES = new Set([
   'auto_intake', 'auto_intake_failed', 'auto_intake_recovered', 'merged', 'enqueued', 'dequeued', 'expired', 'rejected', 'closed', 'blocked_by_dependency',
-  'merge_refused', 'merge_order_invalid', 'merge_order_blocked', 'lane_frozen', 'lane_paused', 'lane_resumed', 'health_alert', 'request_rejected',
+  'merge_refused', 'merge_order_invalid', 'merge_order_blocked', 'lane_frozen', 'lane_paused', 'lane_pause_reminder', 'lane_resumed', 'health_alert', 'request_rejected',
   'main_ci_red', 'integration_ci_red', 'integration_ci_recovered',
 ])
 
 // 每个要叫醒的事件一行 JSON，只带 type、repo、pr、branch、reason / head；没有就返回空数组。
 // 红灯事件另带 cause（弄红它的 PR，查不到是 null）和 owners（集成分支负责人），巡检脚本按它们决定飞书发给谁（#53）。
+// 暂停超时事件（#64）另带 since（暂停开始时间）、prs（等待中的 PR 号列表）、notifySessions（按 requests/*.json 解析去重后的 lead 会话列表）。
 // 车道事件和状态变化可能对同一 PR 各报一次同类事件（如 merged），按 type+repo+pr+branch 只留第一条
 // （branch 区分同一轮里不同分支的 CI 红灯，#48；没有 branch 的事件和以前一样）。
 export function toEventLines(events = []) {
@@ -23,8 +25,9 @@ export function toEventLines(events = []) {
       seen.add(key)
       return true
     })
-    .map(({ type, repo = null, pr = null, branch = null, reason = null, head = null, cause, owners }) => JSON.stringify({
+    .map(({ type, repo = null, pr = null, branch = null, reason = null, head = null, cause, owners, since, prs, notifySessions }) => JSON.stringify({
       type, repo, pr, ...(branch ? { branch } : {}), ...(reason ? { reason } : {}), ...(head ? { head } : {}),
       ...(cause !== undefined ? { cause } : {}), ...(owners ? { owners } : {}),
+      ...(since ? { since } : {}), ...(prs !== undefined ? { prs } : {}), ...(notifySessions?.length ? { notifySessions } : {}),
     }))
 }

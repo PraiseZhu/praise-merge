@@ -1,6 +1,15 @@
 // 一轮里对单个 PR 的只读事实，按需取、取过就缓存。门禁和车道都从这里读，不各自拼请求。
 const PASSING_CONCLUSIONS = new Set(['success', 'neutral', 'skipped'])
 
+// 判断 check run 是否已跑完（#64）：GitHub 偶发脏记录把 status 留在 in_progress，
+// 但 conclusion 与有效 completed_at 都已写入。两者同时具备时按已跑完处理，再按 conclusion 判红绿；
+// 缺任一项仍按未跑完，不放宽真在跑或真红的门禁。
+export function isCheckRunCompleted(run) {
+  if (run?.status === 'completed') return true
+  return typeof run?.conclusion === 'string' && run.conclusion.trim().length > 0
+    && typeof run?.completed_at === 'string' && !Number.isNaN(Date.parse(run.completed_at))
+}
+
 export function createFacts({ client, repo, number }) {
   const [owner, name] = repo.split('/')
   const memo = new Map()
@@ -40,8 +49,9 @@ export function createFacts({ client, repo, number }) {
         for (const run of batch) {
           const prev = states.get(run.name)
           if (prev?.kind === 'check' && prev.id > run.id) continue
-          const passed = run.status === 'completed' && PASSING_CONCLUSIONS.has(run.conclusion)
-          states.set(run.name, { kind: 'check', id: run.id, appId: run.app?.id ?? null, headSha: run.head_sha ?? null, reviewTitle: run.output?.title ?? '', reviewSummary: run.output?.summary ?? '', state: run.status === 'completed' ? run.conclusion : run.status, passed })
+          const completed = isCheckRunCompleted(run)
+          const passed = completed && PASSING_CONCLUSIONS.has(run.conclusion)
+          states.set(run.name, { kind: 'check', id: run.id, appId: run.app?.id ?? null, headSha: run.head_sha ?? null, reviewTitle: run.output?.title ?? '', reviewSummary: run.output?.summary ?? '', state: completed ? run.conclusion : run.status, passed })
         }
         if (batch.length < 100 || runsRead >= runsTotal) break
       }
