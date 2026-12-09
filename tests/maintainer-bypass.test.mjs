@@ -139,6 +139,43 @@ test('#70 维护者放行接单后由伙伴自己同步 main（update-branch）�
   assert.equal(item(e).status, 'merged')
 })
 
+test('#70 新仓配置（mivoRequireNonAdminApproval=true）下维护者放行接单后同步 main 换 head，写前重验通过并合入', async () => {
+  const e = await env()
+  const oldHead = e.pr.rest.head.sha
+  const newHead = 'e'.repeat(40)
+  e.policy.repos[MIVO].mivoRequireNonAdminApproval = true
+  e.policy.repos[MIVO].mivoIntegration = false
+  e.policy.repos[MIVO].autoIntake.bases = ['main']
+  e.world.mergeQueue = null
+  e.world.permissions = { PraiseZhu: { permission: 'admin' } }
+  e.pr.rest.base.ref = 'main'
+  e.pr.gql.mergeStateStatus = 'BEHIND'
+  e.world.behindBy = 1
+  e.world.checks = e.world.checks.map((c) => (c.name === 'review-pr (integration)' ? { ...c, name: 'review-pr' } : c))
+
+  // 第 1 轮：按维护者放行接单并触发 update-branch 同步 main
+  await tick(e)
+  assert.equal(merges(e).length, 0)
+  assert.equal(e.fake.writes().filter((c) => c.path.endsWith('/update-branch')).length, 1)
+  assert.equal(item(e).autoIntakeBypassHead, oldHead)
+
+  // 第 2 轮：换新 head，新 head 放行检查未完成 → 等待且不报 head 不一致或缺少标签
+  e.pr.rest.head = { sha: newHead }
+  e.pr.gql.mergeStateStatus = 'CLEAN'
+  e.world.behindBy = 0
+  await tick(e)
+  assert.equal(merges(e).length, 0)
+  assert.doesNotMatch(item(e).reason, /head 与接单授权时不一致/)
+  assert.doesNotMatch(item(e).reason, /auto_intake_label_missing/)
+
+  // 第 3 轮：新 head 的 review-pr 放行检查通过 → 走 readPrChangeBeforeWrite 重验 verifyApproval 后合入新 head
+  e.world.checks.at(-1).head_sha = newHead
+  await tick(e)
+  assert.equal(merges(e).length, 1)
+  assert.equal(merges(e)[0].body.sha, newHead)
+  assert.equal(item(e).status, 'merged')
+})
+
 test('#50 SC1 main 上使用 review-pr 检查也可自动放行', async () => {
   const e = await env()
   e.pr.rest.base.ref = 'main'

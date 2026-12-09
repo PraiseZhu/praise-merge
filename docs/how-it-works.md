@@ -34,7 +34,7 @@ flowchart TD
 - **bot PR 自动接单**：praise-qa bot 开的、指向 main 或集成分支、不是 Draft、带 `review:merge-ready` 标签的 PR，引擎每轮自己接，不用你说。这个标签最近一次必须是审查机 `praisebuild[bot]`（或你本人）挂的，别人手动挂的不认。标签被审查机摘掉，PR 就不合。
 - **同事 PR 自动接单**（2026-11-10 起）：同事 `huangkexin-commits`、`shaoshenze-rgb`、`zhanxinyi-lab` 开的 Mivo PR 和 bot PR 一样接，条件和门禁不变，不要求正文写合并顺序。要排先后，你说「合并」时给依赖。
 
-**受保护路径的维护者自动放行（#50、#70）**：只有 `xindong/mivo-canvas-plugin`、作者 `PraiseZhu` 的 PR 可走这条例外。当前 head 上的 `review-pr`（集成分支为 `review-pr (integration)`）必须由 GitHub Actions App 15368 写入 `success`，head 必须对上，检查输出标题必须是 `受保护路径:作者为维护者,自动放行`，并带 `author-maintainer:praisezhu` 凭据；还要有 `praisebuild[bot]` 在同一 PR 发的明确自动放行说明（带同仓 `review-pr:product-gate kind=arch` 通知链接），或它创建的对应「维护者确认 · PR #」issue（`protected`、关联同一 PR、`review-pr:signoff-mode=notice`）。普通成功检查、人工待确认通知、其他账号复制的说明都不能替代标签。处理和写合并请求前按当前 head 重新核对放行证据（审查机放行本身不绑定接单时的旧提交，同步目标分支换 head 后仍按新 head 的放行检查重判；新 head 无有效放行检查、写前 head 改变、证据撤掉、读取失败或分页不全均不合）。必需检查、合并状态、讨论和依赖顺序要求照旧，不改运行配置即可生效。
+**受保护路径的维护者自动放行（#50、#70）**：只有配置为 Mivo 车道、作者 `PraiseZhu` 的 PR 可走这条例外。当前 head 上的 `review-pr`（集成分支为 `review-pr (integration)`）必须由 GitHub Actions App 15368 写入 `success`，head 必须对上，检查输出标题必须是 `受保护路径:作者为维护者,自动放行`，并带 `author-maintainer:praisezhu` 凭据；还要有 `praisebuild[bot]` 在同一 PR 发的明确自动放行说明（带同仓 `review-pr:product-gate kind=arch` 通知链接），或它创建的对应「维护者确认 · PR #」issue（`protected`、关联同一 PR、`review-pr:signoff-mode=notice`）。普通成功检查、人工待确认通知、其他账号复制的说明都不能替代标签。处理和写合并请求前按当前 head 重新核对放行证据（审查机放行本身不绑定接单时的旧提交，同步目标分支换 head 后仍按新 head 的放行检查重判；新 head 无有效放行检查、写前 head 改变、证据撤掉、读取失败或分页不全均不合）。必需检查、合并状态、讨论和依赖顺序要求照旧，不改运行配置即可生效。
 
 ## 引擎每一轮做什么
 

@@ -369,13 +369,14 @@ async function toDirectMerge({ item, head, base, baseSha, mergeMethod, laneState
     const notice = `${head}|${detail}`
     const type = item.retryableMergeNotice === notice ? 'merge_retryable_waiting' : 'merge_retryable'
     item.retryableMergeNotice = notice
-    return { stopLane: true, reason, events: [{ type, repo: item.repo, pr: item.number, head, reason }] }
+    return { reason, events: [{ type, repo: item.repo, pr: item.number, head, reason }] }
   }
   try {
     res = await client.request('PUT', `/repos/${item.repo}/pulls/${item.number}/merge`, { sha: head, merge_method: mergeMethod })
-    if (recordBlock && res?.merged === false) {
+    if (res?.merged === false) {
       const detail = res.message || 'GitHub 未合并该 PR'
-      return isRecoverableMergeRefusal(detail) ? retryable(detail) : block(detail)
+      if (isRecoverableMergeRefusal(detail)) return retryable(detail)
+      if (recordBlock) return block(detail)
     }
     if (recordBlock && (res?.merged !== true || !res.sha)) throw new Error('GitHub 没有返回明确的合并结果')
   } catch (err) {
@@ -424,14 +425,24 @@ async function toAutoIntakeActorVerdict(item, pr, facts, requireCurrentHead) {
 }
 
 const GENERIC_REFUSAL_WRAPPER = /^(?:(?:GH\d+:\s*)?(?:repository rule violations found|resource blocked|pull request is not mergeable|protected branch update failed(?:\s+for\s+\S+)?|merge failed|unable to merge))(?:\.?)$/i
-const RECOVERABLE_CHECK_CLAUSE = /^(?:(?:\d+\s+of\s+\d+\s+)?(?:required\s+)?status\s+checks?(?:\s+(?:[^.;；\n]|\.(?!\s))+?)?\s+(?:is|are)\s+(?:expected|pending|queued|in[\s_-]progress|waiting|requested|running)|(?:required\s+)?status\s+checks?(?:\s+(?:[^.;；\n]|\.(?!\s))+?)?\s+(?:has|have)\s+not\s+(?:completed|reported|started)|waiting\s+(?:for|on)\s+(?:required\s+)?status(?:\s+checks?)?(?:\s+to\s+be\s+reported)?)(?:\.?)$/i
+const LEADING_WRAPPER_PREFIX = /^(?:(?:GH\d+:\s*)?(?:repository rule violations found|resource blocked|pull request is not mergeable|protected branch update failed(?:\s+for\s+\S+)?|merge failed|unable to merge)):\s*/i
+const QUOTED_CHECK_NAME = '"[^"\\n]+"'
+const QUOTED_CHECK_LIST = `${QUOTED_CHECK_NAME}(?:, ${QUOTED_CHECK_NAME})*(?:,? and ${QUOTED_CHECK_NAME})?`
+const UNQUOTED_CHECK_WORD = '(?!(?:is|are|was|were|has|have|had|must|can|cannot|fail(?:ed|ing|ure)?|error(?:ed)?|block(?:ed|ing)?|reject(?:ed)?|missing|unresolved|timed[_-]?out|cancell?ed)\\b)[^"\\s,;；:]+'
+const UNQUOTED_CHECK_NAME = `${UNQUOTED_CHECK_WORD}(?: ${UNQUOTED_CHECK_WORD})*`
+const CHECK_SUBJECT = `(?:${QUOTED_CHECK_LIST}|${UNQUOTED_CHECK_NAME})`
+const RECOVERABLE_CHECK_CLAUSE = new RegExp(
+  `^(?:(?:\\d+ of \\d+ )?(?:required )?status checks?(?: ${CHECK_SUBJECT})? (?:is|are) (?:expected|pending|queued|in[ _-]progress|waiting|requested|running)|(?:required )?status checks?(?: ${CHECK_SUBJECT})? (?:has|have) not (?:been )?(?:completed|reported|started)|waiting (?:for|on) (?:required )?status(?: checks?)?(?: to be reported)?)(?:\\.?)$`,
+  'i',
+)
 
 // 必需检查未提供 / 排队 / 进行中（如 Required status check ... is expected）属可恢复拒绝，不落 merge_blocked；
-// 多条原因里只要混入任何非此类原因（冲突、缺批准、未解决讨论、检查失败等）就不判可恢复。
+// 先按句拆开并折叠空白确保线性匹配，任一句混入非此类原因（冲突、缺批准、未解决讨论、检查失败等）都不判可恢复。
 export function isRecoverableMergeRefusal(detail) {
   if (typeof detail !== 'string' || !detail.trim()) return false
-  const parts = detail.split(/[；\n]+|\.\s+/).map((s) => s.trim()).filter(Boolean)
-  const clauses = parts.length > 1 && GENERIC_REFUSAL_WRAPPER.test(parts[0]) ? parts.slice(1) : parts
+  const parts = detail.split(/[；\n]+|\.\s+/).map((s) => s.replace(/\s+/g, ' ').trim()).filter(Boolean)
+  const rawClauses = parts.length > 1 && GENERIC_REFUSAL_WRAPPER.test(parts[0]) ? parts.slice(1) : parts
+  const clauses = rawClauses.map((clause, i) => (i === 0 ? clause.replace(LEADING_WRAPPER_PREFIX, '') : clause)).filter(Boolean)
   return clauses.length > 0 && clauses.every((clause) => RECOVERABLE_CHECK_CLAUSE.test(clause))
 }
 
