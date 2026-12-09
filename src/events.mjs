@@ -4,9 +4,10 @@
 // main_ci_red / integration_ci_red（#48）：main 或在用的集成分支当前提交 CI 变红，巡检脚本发飞书给该负责的人（#53），伙伴在会话里转告；integration_ci_recovered：集成分支转绿
 // ci_watch_failed（#48）：CI 红灯监视读 GitHub 失败，只进日志，不在这里
 // lane_pause_reminder（#64）：同一车道同一原因暂停超过 30 分钟发一次，巡检脚本复用飞书「Mivo」机器人发给用户，伙伴再通知带 notify_session 的 lead
+// merge_retryable（#70）：必需检查未提供 / 排队 / 进行中这类可恢复拒合，同 head 同原因首次叫醒伙伴、后续只记 merge_retryable_waiting 日志，不落 merge_blocked
 export const WAKE_TYPES = new Set([
   'auto_intake', 'auto_intake_failed', 'auto_intake_recovered', 'merged', 'enqueued', 'dequeued', 'expired', 'rejected', 'closed', 'blocked_by_dependency',
-  'merge_refused', 'merge_blocked', 'mivo_author_permission_unknown', 'merge_order_invalid', 'merge_order_blocked', 'lane_frozen', 'lane_paused', 'lane_pause_reminder', 'lane_resumed', 'health_alert', 'request_rejected',
+  'merge_refused', 'merge_retryable', 'merge_blocked', 'mivo_author_permission_unknown', 'merge_order_invalid', 'merge_order_blocked', 'lane_frozen', 'lane_paused', 'lane_pause_reminder', 'lane_resumed', 'health_alert', 'request_rejected',
   'main_ci_red', 'integration_ci_red', 'integration_ci_recovered',
 ])
 

@@ -5,6 +5,9 @@ import { existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runTick } from '../src/tick.mjs'
+import { toEventLines } from '../src/events.mjs'
+import { GitHubError } from '../src/github.mjs'
+import { isRecoverableMergeRefusal } from '../src/lanes/mivo.mjs'
 import { failedBranchChecks, greenBranchChecks, makeMivoEnv, makeMivoWorld, seedMivoItem, MIVO, MIVO_CHECKS, MIVO_HEAD, MIVO_MAIN } from './helpers/fake-mivo.mjs'
 
 const DAY = 24 * 60 * 60 * 1000
@@ -345,4 +348,177 @@ test('#14 队列里的 PR 已被别人合并：记 merged 后本轮停下，不�
   assert.equal(item(env, 1).status, 'merged')
   assert.equal(directMerges(env).length, 0)
   assert.equal(item(env, 2).status, 'queued')
+})
+
+// #70 SC2 -----------------------------------------------------------------------------------------
+test('#70 SC2 isRecoverableMergeRefusal：只把必需检查未提供 / 排队 / 进行中判可恢复，混入其他规则拒绝或失败一律不判可恢复', () => {
+  for (const msg of [
+    'Required status check "mivo-verify" is expected.',
+    'Required status check mivo-verify is expected',
+    'Required status check review-pr (integration) is expected',
+    'Required status check "ci.yml" is expected.',
+    'Required status checks "lint + tsc", "mivo-verify", and "review-pr" are expected.',
+    'Required status checks "mivo-verify" and "review-pr" are expected.',
+    'Required status check "mivo-verify" is queued.',
+    'Required status check "mivo-verify" is in progress.',
+    'Required status check "mivo-verify" is in_progress.',
+    'Required status check "mivo-verify" is pending.',
+    'Required status check "mivo-verify" has not been reported.',
+    '2 of 3 required status checks are expected.',
+    'Waiting for status to be reported.',
+    'Repository rule violations found；Required status check "mivo-verify" is expected.',
+    'Repository rule violations found: Required status check "mivo-verify" is expected.',
+    'GH006: Protected branch update failed for refs/heads/main.；Required status check "mivo-verify" is queued.',
+  ]) assert.equal(isRecoverableMergeRefusal(msg), true, msg)
+
+  for (const msg of [
+    '',
+    'Pull Request is not mergeable',
+    'Review threads must be resolved',
+    'Required approving review is missing',
+    'Code quality warnings must be resolved',
+    'CodeQL alerts are blocking this pull request',
+    'Required status check "mivo-verify" is failing.',
+    'Required status check "mivo-verify" failed.',
+    'Resource not accessible by integration',
+    'Repository rule violations found',
+    'Repository rule violations found: ',
+    'Repository rule violations found；Required status check "mivo-verify" is expected.；Review threads must be resolved',
+    'Required status check "mivo-verify" is expected. Review threads must be resolved.',
+    'Required status check "ci" failed, "mivo-verify" is expected.',
+    'Required status check "ci" is failing and "mivo-verify" is expected.',
+    'Required status check "ci" failed, review threads must be resolved, "mivo-verify" is pending.',
+    'Required status check "a" failed and required status check "b" has not completed.',
+    'Required status check ci failed and mivo-verify is expected.',
+  ]) assert.equal(isRecoverableMergeRefusal(msg), false, msg)
+
+  // ReDoS 线性耗时守卫：超长空白/长 token/多引号异常文案不能出现指数或立方级回溯
+  for (const adversarial of [
+    `Required status check ${' '.repeat(5000)}is failing`,
+    `Required status check ${'word '.repeat(5000)}is failing`,
+    `Required status checks ${'"a", '.repeat(2000)}is failing`,
+  ]) {
+    const start = performance.now()
+    assert.equal(isRecoverableMergeRefusal(adversarial), false)
+    assert.ok(performance.now() - start < 50, 'isRecoverableMergeRefusal 回溯耗时过高')
+  }
+})
+
+const approvalMivoEnv = async (worldOverrides = {}) => {
+  const world = noQueue({ permissions: { PraiseZhu: { permission: 'admin' } }, ...worldOverrides })
+  const env = await makeMivoEnv({ world })
+  env.policy.repos[MIVO].mivoRequireNonAdminApproval = true
+  return env
+}
+
+for (const [label, status, mergeError, mergeResult] of [
+  ['405 必需检查 expected', 405, { message: 'Required status check "mivo-verify" is expected.' }, null],
+  ['405 必需检查无引号 expected', 405, { message: 'Required status check mivo-verify is expected' }, null],
+  ['405 检查排队中 queued', 405, { message: 'Required status check "mivo-verify" is queued.' }, null],
+  ['422 检查进行中 in progress', 422, { message: 'Repository rule violations found', errors: [{ message: 'Required status check "mivo-verify" is in progress.' }] }, null],
+  ['403 规则集包裹 expected', 403, { message: 'Resource blocked', errors: [{ message: 'Required status check "mivo-verify" is expected.' }] }, null],
+  ['200 merged=false 检查 pending', 200, null, { merged: false, message: 'Required status check "mivo-verify" is pending.' }],
+]) {
+  test(`#70 SC2 可恢复拒合（${label}）：不进 merge_blocked、同原因仅首次叫醒，下一轮检查通过后正常合入`, async () => {
+    const env = await approvalMivoEnv({ mergeResponse: status, ...(mergeError ? { mergeError } : {}), ...(mergeResult ? { mergeResult } : {}) })
+    seedMivoItem(env.store, 1)
+    const first = await tick(env)
+    assert.equal(item(env).status, 'queued')
+    assert.equal(item(env).mergeBlocked, undefined)
+    assert.match(item(env).reason, /^merge_retryable: /)
+    assert.ok(toEventLines(first.events).some((line) => JSON.parse(line).type === 'merge_retryable'))
+    assert.ok(!first.events.some((e) => e.type === 'merge_blocked'))
+
+    // 同一 head 同一原因再次遇到：仍不进 merge_blocked，日志记 merge_retryable_waiting，不重复叫醒伙伴
+    const second = await tick(env)
+    assert.equal(item(env).status, 'queued')
+    assert.equal(item(env).mergeBlocked, undefined)
+    assert.ok(second.events.some((e) => e.type === 'merge_retryable_waiting'))
+    assert.deepEqual(toEventLines(second.events), [])
+
+    // 下一轮检查就绪、GitHub 允许合并：直接合入
+    env.world.mergeResponse = 200
+    delete env.world.mergeError
+    delete env.world.mergeResult
+    const third = await tick(env)
+    assert.equal(item(env).status, 'merged')
+    assert.equal(item(env).retryableMergeNotice, undefined)
+    assert.ok(third.events.some((e) => e.type === 'merged'))
+    assert.equal(directMerges(env).length, 3)
+  })
+}
+
+test('#70 SC2 非可恢复拒合保持改前行为：冲突（405）仍落 merge_blocked，权限错误（403）仍按未知结果冻结车道', async () => {
+  const conflict = await approvalMivoEnv({ mergeResponse: 405, mergeError: { message: 'Pull Request is not mergeable' } })
+  seedMivoItem(conflict.store, 1)
+  const conflictRes = await tick(conflict)
+  assert.equal(item(conflict).status, 'merge_blocked')
+  assert.equal(item(conflict).mergeBlocked?.head, MIVO_HEAD)
+  assert.ok(conflictRes.events.some((e) => e.type === 'merge_blocked'))
+
+  const perm = await approvalMivoEnv({ mergeResponse: 403, mergeError: { message: 'Resource not accessible by integration' } })
+  seedMivoItem(perm.store, 1)
+  const permRes = await tick(perm)
+  assert.equal(item(perm).status, 'queued')
+  assert.ok(perm.store.loadLanes()[MIVO].frozen)
+  assert.ok(permRes.events.some((e) => e.type === 'lane_frozen'))
+})
+
+test('#70 SC2 复合拒绝混入非可恢复原因（expected + 未解决讨论）：不判可恢复，仍落 merge_blocked', async () => {
+  const env = await approvalMivoEnv({
+    mergeResponse: 422,
+    mergeError: {
+      message: 'Repository rule violations found',
+      errors: [{ message: 'Required status check "mivo-verify" is expected.' }, { message: 'Review threads must be resolved' }],
+    },
+  })
+  seedMivoItem(env.store, 1)
+  const res = await tick(env)
+  assert.equal(item(env).status, 'merge_blocked')
+  assert.equal(item(env).mergeBlocked?.head, MIVO_HEAD)
+  assert.ok(res.events.some((e) => e.type === 'merge_blocked'))
+})
+
+test('#70 SC2 PR #1 遇可恢复拒合时不饿死同仓后续无依赖 PR #2；有依赖的 PR #3 仍等待', async () => {
+  const env = await approvalMivoEnv()
+  seedMivoItem(env.store, 1)
+  seedMivoItem(env.store, 2)
+  const q = env.store.loadQueue()
+  q.items.push({ ...q.items[0], id: `${MIVO}#3`, number: 3, after: [`${MIVO}#1`] })
+  env.store.saveQueue(q)
+  env.world.prs[3] = structuredClone(env.world.prs[1])
+  env.world.prs[3].rest.number = 3
+
+  let blockPr1 = true
+  const original = env.client.request
+  env.client.request = async (...args) => {
+    if (blockPr1 && args[0] === 'PUT' && args[1] === `/repos/${MIVO}/pulls/1/merge`) {
+      throw new GitHubError('PUT', args[1], 405, 'Required status check "mivo-verify" is expected.')
+    }
+    return original(...args)
+  }
+
+  // 第 1 轮：#1 遇可恢复拒合留在 queued，不挡无依赖的 #2 合入（#2 合入后本轮车道停下）
+  const r1 = await tick(env)
+  assert.equal(item(env, 1).status, 'queued')
+  assert.match(item(env, 1).reason, /^merge_retryable: /)
+  assert.equal(item(env, 2).status, 'merged')
+  assert.equal(item(env, 3).status, 'queued')
+  assert.ok(r1.events.some((e) => e.type === 'merge_retryable' && e.pr === 1))
+  assert.ok(r1.events.some((e) => e.type === 'merged' && e.pr === 2))
+
+  // 第 2 轮：#1 仍遇可恢复拒合，只记等待日志；#3 因依赖 #1 仍留在 queued（原因更新为等依赖合入）
+  const r2 = await tick(env)
+  assert.equal(item(env, 1).status, 'queued')
+  assert.equal(item(env, 3).status, 'queued')
+  assert.match(item(env, 3).reason, /等依赖合入/)
+  assert.ok(r2.events.some((e) => e.type === 'merge_retryable_waiting' && e.pr === 1))
+
+  // 第 3 轮：#1 检查就绪后合入；第 4 轮：依赖已满足，#3 合入
+  blockPr1 = false
+  await tick(env)
+  assert.equal(item(env, 1).status, 'merged')
+  assert.equal(item(env, 3).status, 'queued')
+  await tick(env)
+  assert.equal(item(env, 3).status, 'merged')
 })

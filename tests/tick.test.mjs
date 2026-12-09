@@ -5,6 +5,7 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { runTick, unfreezeLane } from '../src/tick.mjs'
 import { makeEnv, makeWorld, makePr, seedItem, passingRun, HEAD, REPO } from './helpers/fake-github.mjs'
+import { makeMivoEnv, makeMivoWorld, labeledEvent, MIVO, MIVO_HEAD } from './helpers/fake-mivo.mjs'
 
 const DAY = 24 * 60 * 60 * 1000
 const tick = (env, now = Date.now()) => runTick({ ...env, now })
@@ -215,4 +216,52 @@ test('#16 SC4 Mivo 车道冻结：同一轮里个人仓照常合并，Mivo 不�
   assert.deepEqual(mivoCalls, [])
   assert.equal(item(env, `${MIVO.toLowerCase()}#9`).status, 'queued')
   assert.match(env.store.loadLanes()[MIVO].frozen.reason, /merged_on_moved_main/)
+})
+
+test('#70 跨轮集成：自动接单 PR 遇可恢复拒合后下轮合入；遇不可恢复拒合落 merge_blocked，换新 head 后自动重接并合入', async () => {
+  const LABEL = 'review:merge-ready'
+  const NEW_HEAD = 'e'.repeat(40)
+  const world = makeMivoWorld({
+    mergeQueue: null,
+    permissions: { PraiseZhu: { permission: 'admin' } },
+    mergeResponse: 405,
+    mergeError: { message: 'Required status check mivo-verify is expected' },
+  })
+  world.prs = {
+    1: {
+      rest: { number: 1, state: 'open', merged: false, draft: false, user: { login: 'PraiseZhu' }, base: { ref: 'main' }, head: { sha: MIVO_HEAD }, labels: [{ name: LABEL }] },
+      gql: { id: 'PR_1', mergeStateStatus: 'CLEAN', mergeQueueEntry: null },
+      events: [labeledEvent(LABEL, 'praisebuild[bot]', 20)],
+    },
+  }
+  world.activity = [{ after: MIVO_HEAD, timestamp: '2026-11-07T00:00:10Z' }]
+  const env = await makeMivoEnv({ world, autoIntake: { authors: ['PraiseZhu'], label: LABEL, base: 'main', label_actors: ['praisebuild[bot]'] } })
+  env.policy.repos[MIVO].mivoRequireNonAdminApproval = true
+
+  // 第 1 轮：自动接单，遇可恢复拒合不落 merge_blocked
+  const r1 = await tick(env)
+  assert.equal(env.store.loadQueue().items[0].status, 'queued')
+  assert.ok(r1.events.some((e) => e.type === 'merge_retryable'))
+
+  // 第 2 轮：变成不可恢复拒合（如未解决讨论）→ 落 merge_blocked
+  env.world.mergeError = { message: 'Review threads must be resolved' }
+  const r2 = await tick(env)
+  assert.equal(env.store.loadQueue().items[0].status, 'merge_blocked')
+  assert.ok(r2.events.some((e) => e.type === 'merge_blocked'))
+
+  // 第 3 轮：换新 head 但新标未挂 → 不重接也不污染 seenHeads
+  env.world.prs[1].rest.head.sha = NEW_HEAD
+  env.world.activity = [{ after: NEW_HEAD, timestamp: '2026-11-07T00:00:25Z' }]
+  const r3 = await tick(env)
+  assert.equal(r3.events.filter((e) => e.type === 'auto_intake').length, 0)
+  assert.deepEqual(env.store.loadQueue().items[0].seenHeads, [MIVO_HEAD])
+
+  // 第 4 轮：新标挂好且 GitHub 允许合并 → 自动重接并合入
+  env.world.prs[1].events.push(labeledEvent(LABEL, 'praisebuild[bot]', 30))
+  env.world.mergeResponse = 200
+  delete env.world.mergeError
+  const r4 = await tick(env)
+  assert.equal(r4.events.filter((e) => e.type === 'auto_intake').length, 1)
+  assert.equal(env.store.loadQueue().items[0].headShaAtAuth, NEW_HEAD)
+  assert.equal(env.store.loadQueue().items[0].status, 'merged')
 })

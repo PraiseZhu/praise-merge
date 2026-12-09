@@ -26,9 +26,9 @@ const PER_PAGE = 100
 
 export const hasLabel = (pr, label) => (pr.labels ?? []).some((l) => l.name === label)
 
-// 标签路径摘标签就不合；维护者放行路径在这里仅核对授权 head，证据由车道另行重验。
+// 标签路径摘标签就不合；维护者放行路径不要求 merge-ready 标签，改为由车道按当前 head 重验放行证据（#70）。
 export function toLabelMissing(item, pr) {
-  if (item.autoIntakeBypassHead && item.autoIntakeBypassHead === pr.head?.sha && item.headShaAtAuth === pr.head.sha) return null
+  if (item.autoIntakeBypassHead) return null
   if (!item.autoIntakeLabel || hasLabel(pr, item.autoIntakeLabel)) return null
   return `auto_intake_label_missing: 期望标签 ${item.autoIntakeLabel}，PR 上没有`
 }
@@ -58,10 +58,11 @@ export async function toLabelActorVerdict({ facts, label, actors, currentPr }) {
   return { ok: true, at: latest.at }
 }
 
-// 已有条目时还接不接：未完成的、已合并或已关闭的不接；过期的接；被移出队列、被拒、依赖失败的只在 head 变了时接
-function toIntakeVerdict(prev, head) {
+// 已有条目时还接不接：未完成的、已合并或已关闭的不接；过期的接；被移出队列、被拒（含 merge_blocked）、依赖失败的只在 head 变了时接
+export function toIntakeVerdict(prev, head) {
   if (!prev) return true
   if (prev.mergeBlocked?.head === head) return false
+  if (prev.status === 'merge_blocked') return !(prev.seenHeads ?? []).includes(head)
   if (!FINAL_STATUSES.has(prev.status)) return false
   if (prev.status === 'merged' || prev.status === 'closed') return false
   if (prev.status === 'expired') return true

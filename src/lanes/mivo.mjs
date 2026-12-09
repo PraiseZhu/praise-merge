@@ -16,7 +16,7 @@
 import { createFacts, isCheckRunCompleted } from '../facts.mjs'
 import { toMaintainerBypassVerdict } from '../maintainer-bypass.mjs'
 import { MIVO_INTEGRATION_MERGE_METHOD, MIVO_INTEGRATION_REVIEW_CHECK, toAuthorMismatch, toMivoBaseMismatch } from '../policy.mjs'
-import { toLabelActorVerdict, toLabelMissing } from '../auto-intake.mjs'
+import { AUTO_INTAKE_SESSION, toLabelActorVerdict, toLabelMissing } from '../auto-intake.mjs'
 import { toRequiredChecksVerdict } from '../mivo-required.mjs'
 import { toMivoApprovalVerdict } from '../mivo-approval.mjs'
 import { GitHubError } from '../github.mjs'
@@ -106,9 +106,12 @@ export default {
     if (pr.merged) return { status: 'merged', stopLane: true, reason: item.queueState === 'enqueued' ? 'merged_by_queue' : 'merged_elsewhere', events: [{ type: 'merged', repo: item.repo, pr: item.number, head: pr.head.sha }] }
     if (pr.state !== 'open') return { status: 'closed', reason: `pr_${pr.state}` }
     const head = pr.head.sha
-    if (!item.seenHeads.includes(head)) item.seenHeads.push(head)
     const approvalRequired = repoPolicy.mivoRequireNonAdminApproval
     if (approvalRequired && item.mergeBlocked?.head === head) return { reason: item.mergeBlocked.reason }
+    // 自动接单的 merge_blocked 条目换 head 后由 intakeAutoPrs 重新接单（通过标签或放行校验后再替换条目）；
+    // 本轮还没满足接单条件时不把新 head 写进 seenHeads，避免后续标签就绪时被 seenHeads 拦住重接。
+    if (item.status === 'merge_blocked' && item.sessionId === AUTO_INTAKE_SESSION) return { reason: item.mergeBlocked?.reason ?? item.reason }
+    if (!item.seenHeads.includes(head)) item.seenHeads.push(head)
     // 授权时的目标分支；#20 之前入队的条目没有记录，那时只收 main
     const base = item.base ?? MAIN
     if (repoPolicy.mivoIntegration === false) {
@@ -357,14 +360,29 @@ async function toDirectMerge({ item, head, base, baseSha, mergeMethod, laneState
   let res
   const block = (detail) => {
     const reason = 'merge_blocked: ' + detail
+    delete item.retryableMergeNotice
     item.mergeBlocked = { head, reason }
     return { status: 'merge_blocked', stopLane: true, reason, events: [{ type: 'merge_blocked', repo: item.repo, pr: item.number, head, reason }] }
   }
+  const retryable = (detail) => {
+    const reason = 'merge_retryable: ' + detail
+    const notice = `${head}|${detail}`
+    const type = item.retryableMergeNotice === notice ? 'merge_retryable_waiting' : 'merge_retryable'
+    item.retryableMergeNotice = notice
+    return { reason, events: [{ type, repo: item.repo, pr: item.number, head, reason }] }
+  }
   try {
     res = await client.request('PUT', `/repos/${item.repo}/pulls/${item.number}/merge`, { sha: head, merge_method: mergeMethod })
-    if (recordBlock && res?.merged === false) return block(res.message || 'GitHub 未合并该 PR')
+    if (res?.merged === false) {
+      const detail = res.message || 'GitHub 未合并该 PR'
+      if (isRecoverableMergeRefusal(detail)) return retryable(detail)
+      if (recordBlock) return block(detail)
+    }
     if (recordBlock && (res?.merged !== true || !res.sha)) throw new Error('GitHub 没有返回明确的合并结果')
   } catch (err) {
+    if (err instanceof GitHubError && [403, 405, 422].includes(err.status) && isRecoverableMergeRefusal(err.detail ?? '')) {
+      return retryable(err.detail)
+    }
     if (recordBlock && err instanceof GitHubError && isRuleRefusal(err)) return block(err.detail || err.message)
     if (err instanceof GitHubError && [405, 409, 422].includes(err.status)) {
       return { stopLane: true, reason: `merge_refused: ${err.message}`, events: [{ type: 'merge_refused', repo: item.repo, pr: item.number, reason: err.message }] }
@@ -374,6 +392,7 @@ async function toDirectMerge({ item, head, base, baseSha, mergeMethod, laneState
     laneState.frozen = { reason, at: new Date().toISOString() }
     return { stopLane: true, reason, events: [{ type: 'lane_frozen', repo: item.repo, reason }] }
   }
+  delete item.retryableMergeNotice
   const events = [{ type: 'merged', repo: item.repo, pr: item.number, head, mergeSha: res.sha }]
   const freeze = (reason) => {
     laneState.frozen = { reason, at: new Date().toISOString() }
@@ -396,14 +415,35 @@ async function toDirectMerge({ item, head, base, baseSha, mergeMethod, laneState
   return { status: 'merged', reason: `merged ${res.sha}`, stopLane: true, events }
 }
 
-// 自动接单按接单时的路径重验：维护者放行绑定授权 head，普通路径要求可信标签。
+// 自动接单按接单时的路径重验：维护者放行按当前 head 重验放行证据（放行本身不绑定接单时的旧 head，#70），普通路径要求可信标签。
 async function toAutoIntakeActorVerdict(item, pr, facts, requireCurrentHead) {
   if (item.autoIntakeBypassHead) {
-    if (item.autoIntakeBypassHead !== pr.head.sha || item.headShaAtAuth !== pr.head.sha) return { ok: false, reason: 'auto_intake_maintainer_bypass: head 与接单授权时不一致' }
     return toMaintainerBypassVerdict({ facts, pr, repo: item.repo })
   }
   if (!item.autoIntakeLabel || toLabelMissing(item, pr)) return null
   return toLabelActorVerdict({ facts, label: item.autoIntakeLabel, actors: item.autoIntakeLabelActors, currentPr: requireCurrentHead ? pr : undefined })
+}
+
+const GENERIC_REFUSAL_WRAPPER = /^(?:(?:GH\d+:\s*)?(?:repository rule violations found|resource blocked|pull request is not mergeable|protected branch update failed(?:\s+for\s+\S+)?|merge failed|unable to merge))(?:\.?)$/i
+const LEADING_WRAPPER_PREFIX = /^(?:(?:GH\d+:\s*)?(?:repository rule violations found|resource blocked|pull request is not mergeable|protected branch update failed(?:\s+for\s+\S+)?|merge failed|unable to merge)):\s*/i
+const QUOTED_CHECK_NAME = '"[^"\\n]+"'
+const QUOTED_CHECK_LIST = `${QUOTED_CHECK_NAME}(?:, ${QUOTED_CHECK_NAME})*(?:,? and ${QUOTED_CHECK_NAME})?`
+const UNQUOTED_CHECK_WORD = '(?!(?:is|are|was|were|has|have|had|must|can|cannot|fail(?:ed|ing|ure)?|error(?:ed)?|block(?:ed|ing)?|reject(?:ed)?|missing|unresolved|timed[_-]?out|cancell?ed)\\b)[^"\\s,;；:]+'
+const UNQUOTED_CHECK_NAME = `${UNQUOTED_CHECK_WORD}(?: ${UNQUOTED_CHECK_WORD})*`
+const CHECK_SUBJECT = `(?:${QUOTED_CHECK_LIST}|${UNQUOTED_CHECK_NAME})`
+const RECOVERABLE_CHECK_CLAUSE = new RegExp(
+  `^(?:(?:\\d+ of \\d+ )?(?:required )?status checks?(?: ${CHECK_SUBJECT})? (?:is|are) (?:expected|pending|queued|in[ _-]progress|waiting|requested|running)|(?:required )?status checks?(?: ${CHECK_SUBJECT})? (?:has|have) not (?:been )?(?:completed|reported|started)|waiting (?:for|on) (?:required )?status(?: checks?)?(?: to be reported)?)(?:\\.?)$`,
+  'i',
+)
+
+// 必需检查未提供 / 排队 / 进行中（如 Required status check ... is expected）属可恢复拒绝，不落 merge_blocked；
+// 先按句拆开并折叠空白确保线性匹配，任一句混入非此类原因（冲突、缺批准、未解决讨论、检查失败等）都不判可恢复。
+export function isRecoverableMergeRefusal(detail) {
+  if (typeof detail !== 'string' || !detail.trim()) return false
+  const parts = detail.split(/[；\n]+|\.\s+/).map((s) => s.replace(/\s+/g, ' ').trim()).filter(Boolean)
+  const rawClauses = parts.length > 1 && GENERIC_REFUSAL_WRAPPER.test(parts[0]) ? parts.slice(1) : parts
+  const clauses = rawClauses.map((clause, i) => (i === 0 ? clause.replace(LEADING_WRAPPER_PREFIX, '') : clause)).filter(Boolean)
+  return clauses.length > 0 && clauses.every((clause) => RECOVERABLE_CHECK_CLAUSE.test(clause))
 }
 
 function isRuleRefusal(err) {
