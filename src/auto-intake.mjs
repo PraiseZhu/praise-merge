@@ -58,10 +58,11 @@ export async function toLabelActorVerdict({ facts, label, actors, currentPr }) {
   return { ok: true, at: latest.at }
 }
 
-// 已有条目时还接不接：未完成的、已合并或已关闭的不接；过期的接；被移出队列、被拒、依赖失败的只在 head 变了时接
-function toIntakeVerdict(prev, head) {
+// 已有条目时还接不接：未完成的、已合并或已关闭的不接；过期的接；被移出队列、被拒（含 merge_blocked）、依赖失败的只在 head 变了时接
+export function toIntakeVerdict(prev, head) {
   if (!prev) return true
   if (prev.mergeBlocked?.head === head) return false
+  if (prev.status === 'merge_blocked') return !(prev.seenHeads ?? []).includes(head)
   if (!FINAL_STATUSES.has(prev.status)) return false
   if (prev.status === 'merged' || prev.status === 'closed') return false
   if (prev.status === 'expired') return true

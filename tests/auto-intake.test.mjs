@@ -6,7 +6,7 @@ import { enqueueRequest } from '../src/enqueue.mjs'
 import { SCHEMA } from '../src/request.mjs'
 import { toPolicy } from '../src/policy.mjs'
 import { toEventLines } from '../src/events.mjs'
-import { AUTO_INTAKE_SESSION, AUTO_INTAKE_TEXT } from '../src/auto-intake.mjs'
+import { AUTO_INTAKE_SESSION, AUTO_INTAKE_TEXT, toIntakeVerdict } from '../src/auto-intake.mjs'
 import { makeMivoEnv, makeMivoWorld, seedMivoItem, labeledEvent, MIVO, MIVO_CHECKS, MIVO_HEAD } from './helpers/fake-mivo.mjs'
 import { makeEnv, makeWorld, makePr, seedItem, HEAD, REPO } from './helpers/fake-github.mjs'
 
@@ -441,4 +441,86 @@ test('#30 SC9 复审 接单出错和已入队条目读不到操作者合在一�
   env.world.listStatus = 503
   const next = await tick(env)
   assert.match(next.events.find((e) => e.type === 'auto_intake_failed').reason, /^列表请求失败（.*）；#3 auto_intake_label_actor: 读不到（上一轮）$/)
+})
+
+// #70 SC1 / SC3 -----------------------------------------------------------------------------------
+test('#70 SC1 SC3 toIntakeVerdict：merge_blocked 换未见过的 head 允许重接，原 head 或已见 head 不接；终态判定与改前一致', () => {
+  const HEAD_A = MIVO_HEAD
+  const HEAD_B = NEW_HEAD
+  const HEAD_C = 'c'.repeat(40)
+  const blocked = { status: 'merge_blocked', mergeBlocked: { head: HEAD_A, reason: 'merge_blocked: rule' }, seenHeads: [HEAD_A] }
+  assert.equal(toIntakeVerdict(blocked, HEAD_A), false)
+  assert.equal(toIntakeVerdict(blocked, HEAD_B), true)
+  assert.equal(toIntakeVerdict({ ...blocked, seenHeads: [HEAD_A, HEAD_B] }, HEAD_B), false)
+  assert.equal(toIntakeVerdict({ ...blocked, seenHeads: [HEAD_A, HEAD_B] }, HEAD_C), true)
+  // 即使缺少 mergeBlocked 字段，也按 seenHeads 判断
+  assert.equal(toIntakeVerdict({ status: 'merge_blocked', seenHeads: [HEAD_A] }, HEAD_A), false)
+  assert.equal(toIntakeVerdict({ status: 'merge_blocked', seenHeads: [HEAD_A] }, HEAD_B), true)
+  // SC3：已合并、已关闭、已过期、排队中与改前一致
+  assert.equal(toIntakeVerdict({ status: 'queued', seenHeads: [HEAD_A] }, HEAD_B), false)
+  assert.equal(toIntakeVerdict({ status: 'merged', seenHeads: [HEAD_A] }, HEAD_B), false)
+  assert.equal(toIntakeVerdict({ status: 'closed', seenHeads: [HEAD_A] }, HEAD_B), false)
+  assert.equal(toIntakeVerdict({ status: 'expired', seenHeads: [HEAD_A] }, HEAD_A), true)
+  assert.equal(toIntakeVerdict({ status: 'expired', mergeBlocked: { head: HEAD_A, reason: 'merge_blocked: rule' }, seenHeads: [HEAD_A] }, HEAD_A), false)
+  assert.equal(toIntakeVerdict({ status: 'expired', mergeBlocked: { head: HEAD_A, reason: 'merge_blocked: rule' }, seenHeads: [HEAD_A] }, HEAD_B), true)
+})
+
+test('#70 SC1 队列条目为 merge_blocked（head A）：head 仍为 A 不重接；变为 B 后本轮重新接单并替换条目、重走门禁', async () => {
+  const sameHead = await makeMivoEnv({ world: paused({ prs: { 1: { head: { sha: MIVO_HEAD } } } }), autoIntake: RULE })
+  seedMivoItem(sameHead.store, 1, {
+    ...AUTO_ITEM,
+    status: 'merge_blocked',
+    reason: 'merge_blocked: Review threads must be resolved',
+    mergeBlocked: { head: MIVO_HEAD, reason: 'merge_blocked: Review threads must be resolved' },
+    seenHeads: [MIVO_HEAD],
+  })
+  const sameRes = await tick(sameHead)
+  assert.equal(sameRes.events.filter((e) => e.type === 'auto_intake').length, 0)
+  assert.equal(item(sameHead).status, 'merge_blocked')
+  assert.equal(item(sameHead).headShaAtAuth, MIVO_HEAD)
+
+  const changedHead = await makeMivoEnv({ world: botWorld({ prs: { 1: { head: { sha: NEW_HEAD } } } }), autoIntake: RULE })
+  seedMivoItem(changedHead.store, 1, {
+    ...AUTO_ITEM,
+    status: 'merge_blocked',
+    reason: 'merge_blocked: Review threads must be resolved',
+    mergeBlocked: { head: MIVO_HEAD, reason: 'merge_blocked: Review threads must be resolved' },
+    seenHeads: [MIVO_HEAD],
+  })
+  const changedRes = await tick(changedHead)
+  const intakes = changedRes.events.filter((e) => e.type === 'auto_intake')
+  assert.equal(intakes.length, 1)
+  assert.equal(intakes[0].head, NEW_HEAD)
+  assert.equal(intakes[0].reason, '重新接单（上次 merge_blocked）')
+  assert.equal(item(changedHead).headShaAtAuth, NEW_HEAD)
+  assert.equal(item(changedHead).mergeBlocked, undefined)
+  assert.deepEqual(item(changedHead).seenHeads, [MIVO_HEAD, NEW_HEAD])
+  assert.equal(item(changedHead).status, 'merged')
+  assert.deepEqual(directMerges(changedHead).map((c) => c.body.sha), [NEW_HEAD])
+})
+
+test('#70 SC1 merge_blocked 换到新 head B 时标签尚未就绪：本轮不污染 seenHeads，下轮标签就绪后正常重新接单并合入', async () => {
+  const world = botWorld({ prs: { 1: { head: { sha: NEW_HEAD }, labels: [] } } })
+  const env = await makeMivoEnv({ world, autoIntake: RULE })
+  seedMivoItem(env.store, 1, {
+    ...AUTO_ITEM,
+    status: 'merge_blocked',
+    reason: 'merge_blocked: Review threads must be resolved',
+    mergeBlocked: { head: MIVO_HEAD, reason: 'merge_blocked: Review threads must be resolved' },
+    seenHeads: [MIVO_HEAD],
+  })
+  // 第一轮：已推 B，但审查机还没挂标；不应接单，也不应把 B 写进 seenHeads
+  const waiting = await tick(env)
+  assert.equal(waiting.events.filter((e) => e.type === 'auto_intake').length, 0)
+  assert.equal(directMerges(env).length, 0)
+  assert.equal(item(env).status, 'merge_blocked')
+  assert.deepEqual(item(env).seenHeads, [MIVO_HEAD])
+
+  // 第二轮：审查机挂好标；应重新接单 B 并合入
+  env.world.prs[1].rest.labels = [{ name: LABEL }]
+  const ready = await tick(env)
+  assert.equal(ready.events.filter((e) => e.type === 'auto_intake').length, 1)
+  assert.equal(item(env).headShaAtAuth, NEW_HEAD)
+  assert.equal(item(env).status, 'merged')
+  assert.deepEqual(directMerges(env).map((c) => c.body.sha), [NEW_HEAD])
 })
