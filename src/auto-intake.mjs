@@ -26,9 +26,9 @@ const PER_PAGE = 100
 
 export const hasLabel = (pr, label) => (pr.labels ?? []).some((l) => l.name === label)
 
-// 标签路径摘标签就不合；维护者放行路径在这里仅核对授权 head，证据由车道另行重验。
+// 标签路径摘标签就不合；维护者放行路径不要求 merge-ready 标签，改为由车道按当前 head 重验放行证据（#70）。
 export function toLabelMissing(item, pr) {
-  if (item.autoIntakeBypassHead && item.autoIntakeBypassHead === pr.head?.sha && item.headShaAtAuth === pr.head.sha) return null
+  if (item.autoIntakeBypassHead) return null
   if (!item.autoIntakeLabel || hasLabel(pr, item.autoIntakeLabel)) return null
   return `auto_intake_label_missing: 期望标签 ${item.autoIntakeLabel}，PR 上没有`
 }

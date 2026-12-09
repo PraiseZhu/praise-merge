@@ -414,10 +414,9 @@ async function toDirectMerge({ item, head, base, baseSha, mergeMethod, laneState
   return { status: 'merged', reason: `merged ${res.sha}`, stopLane: true, events }
 }
 
-// 自动接单按接单时的路径重验：维护者放行绑定授权 head，普通路径要求可信标签。
+// 自动接单按接单时的路径重验：维护者放行按当前 head 重验放行证据（放行本身不绑定接单时的旧 head，#70），普通路径要求可信标签。
 async function toAutoIntakeActorVerdict(item, pr, facts, requireCurrentHead) {
   if (item.autoIntakeBypassHead) {
-    if (item.autoIntakeBypassHead !== pr.head.sha || item.headShaAtAuth !== pr.head.sha) return { ok: false, reason: 'auto_intake_maintainer_bypass: head 与接单授权时不一致' }
     return toMaintainerBypassVerdict({ facts, pr, repo: item.repo })
   }
   if (!item.autoIntakeLabel || toLabelMissing(item, pr)) return null

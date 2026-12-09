@@ -83,16 +83,60 @@ for (const [name, change] of [
   assert.equal(merges(e).length, 0)
 })
 
-test('#50 SC4 已接单后换 head，即使新 head 检查成功也不能沿用旧授权', async () => {
+test('#70 维护者放行接单后换 head：新 head 无有效放行检查时不合；新 head 放行检查通过后按当前 head 合入', async () => {
   const e = await env()
   e.world.threads = [{ isResolved: false }]
   await tick(e)
   assert.ok(item(e))
   e.world.threads = []
-  e.pr.rest.head = { sha: 'e'.repeat(40) }
-  e.world.checks.at(-1).head_sha = e.pr.rest.head.sha
+  const newHead = 'e'.repeat(40)
+  e.pr.rest.head = { sha: newHead }
+  // 检查仍属于旧 head：不能沿用旧 head 的放行检查
   await tick(e)
   assert.equal(merges(e).length, 0)
+  assert.match(item(e).reason, /auto_intake_maintainer_bypass: 当前 head 的 .* 未成功或写入方\/head 不符/)
+  assert.doesNotMatch(item(e).reason, /auto_intake_label_missing/)
+
+  // 新 head 上审查机写出有效维护者放行检查后：直接合入新 head
+  e.world.checks.at(-1).head_sha = newHead
+  await tick(e)
+  assert.equal(merges(e).length, 1)
+  assert.equal(merges(e)[0].body.sha, newHead)
+  assert.equal(item(e).status, 'merged')
+})
+
+test('#70 维护者放行接单后由伙伴自己同步 main（update-branch）换 head：新 head 检查通过后继续合入', async () => {
+  const e = await env()
+  const oldHead = e.pr.rest.head.sha
+  const newHead = 'e'.repeat(40)
+  e.pr.rest.base.ref = 'main'
+  e.pr.gql.mergeStateStatus = 'BEHIND'
+  e.world.behindBy = 1
+  e.world.checks = e.world.checks.map((c) => (c.name === 'review-pr (integration)' ? { ...c, name: 'review-pr' } : c))
+
+  // 第 1 轮：按维护者放行接单，因 BEHIND 调 update-branch 同步 main（不合并）
+  await tick(e)
+  assert.equal(merges(e).length, 0)
+  const updates = e.fake.writes().filter((c) => c.path.endsWith('/update-branch'))
+  assert.equal(updates.length, 1)
+  assert.equal(updates[0].body.expected_head_sha, oldHead)
+  assert.equal(item(e).autoIntakeBypassHead, oldHead)
+
+  // 第 2 轮：update-branch 产生新 head，但新 head 上审查机还在跑（仍只有旧 head 检查）→ 等待、不卡死在 head 不一致或缺少标签
+  e.pr.rest.head = { sha: newHead }
+  e.pr.gql.mergeStateStatus = 'CLEAN'
+  e.world.behindBy = 0
+  await tick(e)
+  assert.equal(merges(e).length, 0)
+  assert.doesNotMatch(item(e).reason, /head 与接单授权时不一致/)
+  assert.doesNotMatch(item(e).reason, /auto_intake_label_missing/)
+
+  // 第 3 轮：新 head 的 review-pr 放行检查通过 → 正常合入新 head
+  e.world.checks.at(-1).head_sha = newHead
+  await tick(e)
+  assert.equal(merges(e).length, 1)
+  assert.equal(merges(e)[0].body.sha, newHead)
+  assert.equal(item(e).status, 'merged')
 })
 
 test('#50 SC1 main 上使用 review-pr 检查也可自动放行', async () => {
