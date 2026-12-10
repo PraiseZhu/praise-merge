@@ -9,5 +9,10 @@
     "keychain_account": "mivo-review",
     "to_email": "<兜底收件人（用户）的公司邮箱，只写在 Mini 的 config/app.json，不进仓库>",
     "roster_files": ["/<改成 Mini 上家目录的路径>/.cindy/org-rosters/xindong-org/README.md"]
+  },
+  "cindy_group": {
+    "group_id": "00000000-0000-0000-0000-000000000000",
+    "name": "Mivo插件开发",
+    "mentions": { "<GitHub 账号>": "00000000-0000-0000-0000-000000000000" }
   }
 }

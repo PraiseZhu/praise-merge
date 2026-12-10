@@ -1,0 +1,265 @@
+// 2026-12-10：所有人都要看的通知（main 变红、暂停超时、main 恢复）改发 Cindy 群「Mivo插件开发」，集成分支变红照旧飞书私聊。
+// 脚本只生成「群播报」写进给伙伴的消息，由伙伴调 send_group_message 发；没配 cindy_group 时和以前完全一样。
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { createServer } from 'node:http'
+import { createInterface } from 'node:readline'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { toAppConfig, toCindyGroupConfig } from '../src/policy.mjs'
+import { toCiRedText, toPauseReminderText } from '../src/feishu.mjs'
+import { isMainResume, toGroupBroadcast, toIdempotencyKey } from '../src/group-notice.mjs'
+import { toPartnerMessage } from '../scripts/cindy-tick.mjs'
+import { makeTempDir } from './helpers/fake-github.mjs'
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+const MIVO = 'xindong/cindy-mivo-plugin'
+const GROUP = '11111111-2222-4333-8444-555555555555'
+const ALICE_ID = 'aaaaaaaa-2222-4333-8444-555555555555'
+const KEY_RE = /^[a-zA-Z0-9_.:-]{8,160}$/
+const GROUP_CFG = { group_id: GROUP, name: 'Mivo插件开发', mentions: { Alice: ALICE_ID } }
+const MAIN_RED = { type: 'main_ci_red', repo: MIVO, pr: null, branch: 'main', reason: 'main aaaaaaaa CI=failure', head: 'a'.repeat(40), cause: { sha: 'a'.repeat(40), pr: 77, author: 'alice', certain: true } }
+const INT_RED = { type: 'integration_ci_red', repo: MIVO, pr: null, branch: 'integration/x', reason: 'integration/x 99999999 smoke=failure（在用的 PR：#1）', head: '9'.repeat(40), owners: ['bob'], cause: { sha: '9'.repeat(40), pr: 5, author: 'bob', certain: true } }
+const PAUSE = { type: 'lane_pause_reminder', repo: MIVO, reason: 'main_checks_not_green: aaaaaaaa CI=failure', since: '2026-12-10T01:02:03.000Z', prs: [7, 9] }
+const RESUMED = { type: 'lane_resumed', repo: MIVO, reason: 'main_checks_not_green: aaaaaaaa CI=failure', since: '2026-12-10T01:02:03.000Z' }
+const cfg = toCindyGroupConfig(GROUP_CFG)
+
+// 配置校验
+
+test('cindy_group 配置：合法写法解析成 groupId / name / mentions（账号转小写）；不写是 null；name、mentions 可省', () => {
+  assert.deepEqual(cfg, { groupId: GROUP, name: 'Mivo插件开发', mentions: { alice: ALICE_ID } })
+  assert.deepEqual(toCindyGroupConfig({ group_id: GROUP }), { groupId: GROUP, name: null, mentions: {} })
+  assert.equal(toCindyGroupConfig(undefined), null)
+  const app = toAppConfig({ app_id: 1, key_path: '/k', installations: { x: 2 }, cindy_group: GROUP_CFG })
+  assert.equal(app.cindyGroup.groupId, GROUP)
+  assert.equal(toAppConfig({ app_id: 1, key_path: '/k', installations: { x: 2 } }).cindyGroup, null)
+})
+
+test('cindy_group 配置：缺 group_id、group_id 或 mentions 的值不是 UUID、name 或 mentions 类型不对都报错，并写清是哪个键', () => {
+  assert.throws(() => toCindyGroupConfig({ name: 'x' }), /cindy_group\.group_id/)
+  assert.throws(() => toCindyGroupConfig({ group_id: 'not-a-uuid' }), /cindy_group\.group_id 应为 UUID/)
+  assert.throws(() => toCindyGroupConfig({ group_id: GROUP, mentions: { bob: 'xyz' } }), /cindy_group\.mentions\.bob 应为 UUID/)
+  assert.throws(() => toCindyGroupConfig({ group_id: GROUP, mentions: [] }), /cindy_group\.mentions 应为对象/)
+  assert.throws(() => toCindyGroupConfig({ group_id: GROUP, name: 5 }), /cindy_group\.name/)
+  assert.throws(() => toCindyGroupConfig('x'), /cindy_group 应为对象/)
+})
+
+// 正文、@、幂等键
+
+test('群播报：main 变红正文和飞书只差最后一行；@ 弄红它的 PR 作者，对不上的账号记进 missed，机器人账号跳过；幂等键合规且稳定', () => {
+  const b = toGroupBroadcast(MAIN_RED, cfg)
+  const feishuLines = toCiRedText(MAIN_RED).split('\n')
+  assert.deepEqual(b.text.split('\n').slice(0, -1), feishuLines.slice(0, -1))
+  assert.equal(b.text.split('\n').at(-1), '（合并伙伴自动通报）')
+  assert.equal(feishuLines.at(-1), '（合并伙伴自动通知，在这里回复没人收得到）', '飞书那条保持原样')
+  assert.equal(b.groupId, GROUP)
+  assert.deepEqual(b.mentionActorIds, [ALICE_ID])
+  assert.deepEqual(b.missed, [])
+  assert.equal(b.idempotencyKey, `pm.main-red.${MIVO.replace('/', '.')}.${'a'.repeat(12)}`)
+  assert.match(b.idempotencyKey, KEY_RE)
+  assert.equal(toGroupBroadcast(MAIN_RED, cfg).idempotencyKey, b.idempotencyKey, '同一事件键相同')
+  assert.notEqual(toGroupBroadcast({ ...MAIN_RED, head: 'b'.repeat(40) }, cfg).idempotencyKey, b.idempotencyKey)
+  const stranger = toGroupBroadcast({ ...MAIN_RED, cause: { ...MAIN_RED.cause, author: 'carol' } }, cfg)
+  assert.deepEqual([stranger.mentionActorIds, stranger.missed], [[], ['carol']])
+  const bot = toGroupBroadcast({ ...MAIN_RED, cause: { ...MAIN_RED.cause, author: 'praise-qa[bot]' } }, cfg)
+  assert.deepEqual([bot.mentionActorIds, bot.missed], [[], []])
+  assert.deepEqual(toGroupBroadcast({ ...MAIN_RED, cause: null }, cfg).mentionActorIds, [])
+})
+
+test('群播报：暂停超时只换末尾说明（保留只提醒一次的意思），不 @ 人；恢复一句话带 actions 链接，不 @ 人；键按暂停开始时间区分', () => {
+  const p = toGroupBroadcast(PAUSE, cfg)
+  assert.deepEqual(p.text.split('\n').slice(0, -1), toPauseReminderText(PAUSE).split('\n').slice(0, -1))
+  assert.equal(p.text.split('\n').at(-1), '（同一原因暂停超过 30 分钟仅提醒一次；合并伙伴自动通报）')
+  assert.deepEqual(p.mentionActorIds, [])
+  assert.equal(p.idempotencyKey, `pm.pause.${MIVO.replace('/', '.')}.2026-12-10T01:02:03.000Z`)
+  assert.match(p.idempotencyKey, KEY_RE)
+  const r = toGroupBroadcast(RESUMED, cfg)
+  assert.equal(r.text.split('\n')[0], `Mivo main 已转全绿，合并通道恢复：${MIVO}`)
+  assert.ok(r.text.includes(`https://github.com/${MIVO}/actions?query=branch%3Amain`))
+  assert.deepEqual(r.mentionActorIds, [])
+  assert.match(r.idempotencyKey, KEY_RE)
+  assert.equal(r.idempotencyKey, toGroupBroadcast(RESUMED, cfg).idempotencyKey)
+  assert.notEqual(r.idempotencyKey, toGroupBroadcast({ ...RESUMED, since: '2026-12-10T05:00:00.000Z' }, cfg).idempotencyKey)
+})
+
+test('幂等键：不允许的字符换成 .，超长截到 160', () => {
+  assert.equal(toIdempotencyKey('a/b', 'c d'), 'pm.a.b.c.d')
+  const long = toIdempotencyKey('x'.repeat(300))
+  assert.equal(long.length, 160)
+  assert.match(long, KEY_RE)
+})
+
+test('恢复只在之前因 main 检查没全绿而暂停时才发群', () => {
+  assert.equal(isMainResume(RESUMED), true)
+  assert.equal(isMainResume({ ...RESUMED, reason: 'main_ci_not_success: aaaaaaaa x' }), true)
+  assert.equal(isMainResume({ ...RESUMED, reason: 'something_else' }), false)
+  assert.equal(isMainResume({ type: 'lane_resumed', repo: MIVO }), false, '没有原因（旧事件）不发')
+})
+
+// 给伙伴的消息
+
+test('给伙伴的消息：每条群播报一段，格式固定；没有群播报时和原来逐字一样', () => {
+  const lines = [JSON.stringify(MAIN_RED)]
+  const head = ['praise-merge 事件（1 条）', '```jsonl', ...lines, '```', '按 praise-merge 仓 docs/operations.md「伙伴怎么处理事件」通知用户。']
+  assert.equal(toPartnerMessage(lines, { shadow: false }), head.join('\n'))
+  const b = toGroupBroadcast({ ...MAIN_RED, cause: { ...MAIN_RED.cause, author: 'carol' } }, cfg)
+  const message = toPartnerMessage(lines, { shadow: false, group: [b], groupName: cfg.name })
+  assert.equal(message, [...head,
+    '【群播报】发到 Cindy 群「Mivo插件开发」',
+    `group_id: ${GROUP}`,
+    `idempotency_key: ${b.idempotencyKey}`,
+    'mention_actor_ids: []',
+    '没 @ 到：@carol（群成员表里没有）',
+    '正文：', '~~~text', b.text, '~~~'].join('\n'))
+  const withMention = toPartnerMessage(lines, { shadow: false, group: [toGroupBroadcast(MAIN_RED, cfg)], groupName: cfg.name })
+  assert.ok(withMention.includes(`mention_actor_ids: ["${ALICE_ID}"]`))
+  assert.ok(!withMention.includes('没 @ 到'))
+})
+
+// 脚本入口（扮演 Cindy 宿主，飞书用本机假服务器）
+
+async function withFeishuServer(fn) {
+  const calls = []
+  const server = createServer((req, res) => {
+    let body = ''
+    req.on('data', (d) => { body += d })
+    req.on('end', () => {
+      const path = req.url.split('?')[0]
+      const parsed = JSON.parse(body || '{}')
+      calls.push({ path, body: parsed })
+      const data = path.endsWith('/tenant_access_token/internal') ? { code: 0, tenant_access_token: 'tok' }
+        : path.endsWith('/batch_get_id') ? { code: 0, data: { user_list: parsed.emails.map((email) => ({ email, user_id: `ou_${email.split('@')[0]}` })) } } : { code: 0 }
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(data))
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    return await fn({ api: `http://127.0.0.1:${server.address().port}`, calls })
+  } finally {
+    server.close()
+  }
+}
+
+const FEISHU = { app_id: 'cli_x', keychain_service: 's', keychain_account: 'a', to_email: 'someone@example.invalid' }
+function writeConfig(extra) {
+  const dir = makeTempDir()
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'app.json'), JSON.stringify({ app_id: 1, key_path: '/k', installations: { xindong: 2 }, shadow: false, feishu: FEISHU, ...extra }))
+  return dir
+}
+const secretCmd = JSON.stringify([process.execPath, '-e', 'process.stdout.write("s3cret")'])
+const sendsOf = (calls) => calls.filter((c) => c.path === '/im/v1/messages').map((c) => JSON.parse(c.body.content).text)
+
+async function runAsHost({ events, extraEnv }) {
+  const child = spawn(process.execPath, [join(root, 'scripts', 'cindy-tick.mjs')], {
+    env: {
+      ...process.env, CINDY_SCRIPT_PROTOCOL: '1', PRAISE_MERGE_STATE: makeTempDir(), PRAISE_MERGE_PARTNER_SESSION: 'dev::partner',
+      PRAISE_MERGE_TICK_CMD: JSON.stringify([process.execPath, '-e', `process.stdout.write(${JSON.stringify(JSON.stringify({ shadow: false, events }))})`]),
+      PRAISE_MERGE_FEISHU_SECRET_CMD: secretCmd,
+      ...extraEnv,
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  })
+  const frames = []
+  child.stdin.write(`${JSON.stringify({ protocol: 'cindy-script/1', type: 'start', context: {} })}\n`)
+  for await (const line of createInterface({ input: child.stdout })) {
+    const frame = JSON.parse(line)
+    frames.push(frame)
+    if (frame.type === 'call') child.stdin.write(`${JSON.stringify({ protocol: 'cindy-script/1', type: 'call_result', id: frame.id, ok: true, result: { target_session_id: frame.params.target_session_id } })}\n`)
+    if (frame.type === 'complete') child.stdin.end()
+  }
+  await new Promise((resolve) => child.on('close', resolve))
+  const call = frames.find((f) => f.type === 'call')
+  return { message: call?.params.message ?? null, summary: JSON.parse(frames.find((f) => f.type === 'complete').resultText) }
+}
+
+test('脚本入口：配了群时 main 变红、暂停超时、恢复都只进群播报，不调飞书；集成分支变红照旧走飞书', async () => {
+  await withFeishuServer(async ({ api, calls }) => {
+    const { message, summary } = await runAsHost({
+      events: [MAIN_RED, PAUSE, RESUMED],
+      extraEnv: { PRAISE_MERGE_CONFIG: writeConfig({ cindy_group: GROUP_CFG }), PRAISE_MERGE_FEISHU_API: api },
+    })
+    assert.equal(calls.length, 0, '一个飞书请求都没有')
+    assert.equal(summary.feishu, undefined)
+    assert.equal(summary.group, 3)
+    assert.equal((message.match(/【群播报】/g) ?? []).length, 3)
+    assert.ok(!message.includes('飞书（Mivo 机器人）'))
+    assert.ok(message.includes(`mention_actor_ids: ["${ALICE_ID}"]`))
+    assert.ok(message.includes('（合并伙伴自动通报）'))
+    assert.ok(!message.includes('在这里回复没人收得到'))
+  })
+  await withFeishuServer(async ({ api, calls }) => {
+    const { message, summary } = await runAsHost({
+      events: [MAIN_RED, INT_RED],
+      extraEnv: { PRAISE_MERGE_CONFIG: writeConfig({ cindy_group: GROUP_CFG }), PRAISE_MERGE_FEISHU_API: api },
+    })
+    assert.ok(sendsOf(calls).length >= 1, '集成分支变红照旧发飞书')
+    assert.ok(sendsOf(calls).every((t) => !t.includes('Mivo CI 变红：main\n')), '飞书里没有 main 那条')
+    assert.equal(summary.group, 1)
+    assert.equal((message.match(/【群播报】/g) ?? []).length, 1)
+    assert.match(message, /飞书（Mivo 机器人）已发给.*integration\/x CI 变红/)
+  })
+})
+
+test('脚本入口：没配 cindy_group 时和以前完全一样（飞书发 main 变红和暂停超时，没有群播报，恢复不通报）', async () => {
+  await withFeishuServer(async ({ api, calls }) => {
+    const { message, summary } = await runAsHost({
+      events: [MAIN_RED, PAUSE, RESUMED],
+      extraEnv: { PRAISE_MERGE_CONFIG: writeConfig({}), PRAISE_MERGE_FEISHU_API: api },
+    })
+    const texts = sendsOf(calls)
+    assert.ok(texts.some((t) => t.includes('Mivo CI 变红：main')))
+    assert.ok(texts.some((t) => t.includes('合并车道暂停超时')))
+    assert.ok(texts.every((t) => !t.includes('合并伙伴自动通报')))
+    assert.equal(summary.group, undefined)
+    assert.ok(!message.includes('【群播报】'))
+    assert.ok(!message.includes('群播报没配好'))
+  })
+})
+
+test('脚本入口：恢复的原因不是 main 检查没全绿时不发群；群配置写坏时变红和暂停超时仍发飞书，并在消息里写原因', async () => {
+  await withFeishuServer(async ({ api, calls }) => {
+    const odd = await runAsHost({
+      events: [{ ...RESUMED, reason: 'something_else' }],
+      extraEnv: { PRAISE_MERGE_CONFIG: writeConfig({ cindy_group: GROUP_CFG }), PRAISE_MERGE_FEISHU_API: api },
+    })
+    assert.equal(odd.summary.group, undefined)
+    assert.ok(!odd.message.includes('【群播报】'))
+    const bad = await runAsHost({
+      events: [MAIN_RED, PAUSE, RESUMED],
+      extraEnv: { PRAISE_MERGE_CONFIG: writeConfig({ cindy_group: { group_id: 'oops' } }), PRAISE_MERGE_FEISHU_API: api },
+    })
+    const texts = sendsOf(calls)
+    assert.ok(texts.some((t) => t.includes('Mivo CI 变红：main')), '变红照发飞书')
+    assert.ok(texts.some((t) => t.includes('合并车道暂停超时')), '暂停超时照发飞书')
+    assert.equal(bad.summary.group, undefined)
+    assert.match(bad.message, /Cindy 群播报没配好（app\.json\.cindy_group\.group_id 应为 UUID/)
+    assert.ok(!bad.message.includes('【群播报】'))
+  })
+})
+
+test('脚本入口：这一轮没有要发群的事件时不读群配置，消息不变', async () => {
+  const { message, summary } = await runAsHost({
+    events: [{ type: 'merged', repo: MIVO, pr: 3, head: 'h' }],
+    extraEnv: { PRAISE_MERGE_CONFIG: join(makeTempDir(), 'missing') },
+  })
+  assert.equal(summary.group, undefined)
+  assert.ok(!message.includes('群播报'))
+})
+
+test('文档：伙伴说明书和 README 写明群播报的发法、失败处理，事件表三行都指向它', () => {
+  const ops = readFileSync(join(root, 'docs', 'operations.md'), 'utf8')
+  const section = ops.slice(ops.indexOf('### Cindy 群播报（2026-12-10 起）'), ops.indexOf('### CI 变红飞书通知'))
+  for (const phrase of ['所有人都要看的信息发 Cindy 群', '`send_group_message`', '`as_teammate: true`', '`idempotency_key`', '`mention_actor_ids`', '不改用用户身份发、不改发飞书', '`integration_ci_red`', '`cindy_group.group_id`', '没 @ 到']) {
+    assert.ok(section.includes(phrase), phrase)
+  }
+  for (const type of ['`lane_paused` / `lane_resumed`', '`lane_pause_reminder`', '`main_ci_red` / `integration_ci_red`']) {
+    const row = ops.split('\n').find((l) => l.startsWith(`| ${type} |`))
+    assert.ok(row?.includes('【群播报】') && row.includes('send_group_message') && row.includes('同一个 `idempotency_key` 重试一次'), type)
+  }
+  assert.ok(ops.includes('main 变红改发 Cindy 群，不再发飞书'))
+  assert.ok(readFileSync(join(root, 'README.md'), 'utf8').includes('`cindy_group`'))
+  assert.ok(readFileSync(join(root, 'config', 'app.example.json'), 'utf8').includes('"cindy_group"'))
+})

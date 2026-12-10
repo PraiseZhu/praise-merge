@@ -138,7 +138,7 @@ export function toAppConfig(raw) {
     installations[owner.toLowerCase()] = id
   }
   // 影子模式默认开：只有显式写 false 才真的写 GitHub
-  return { appId: raw.app_id, keyPath: raw.key_path, installations, shadow: raw.shadow !== false, feishu: toFeishuConfig(raw.feishu) }
+  return { appId: raw.app_id, keyPath: raw.key_path, installations, shadow: raw.shadow !== false, feishu: toFeishuConfig(raw.feishu), cindyGroup: toCindyGroupConfig(raw.cindy_group) }
 }
 
 // app.json 可选的 feishu 段（#48）：CI 变红时用飞书「Mivo」机器人发私聊。不写就是 null（不发飞书）；
@@ -158,6 +158,26 @@ export function toFeishuConfig(raw) {
     throw new Error(`app.json.feishu.roster_files 应为绝对路径的字符串数组，实际 ${JSON.stringify(raw.roster_files)}`)
   }
   return { appId: raw.app_id.trim(), keychainService: raw.keychain_service.trim(), keychainAccount: raw.keychain_account.trim(), toEmail: raw.to_email.trim(), rosterFiles: [...rosterFiles] }
+}
+
+// app.json 可选的 cindy_group 段（2026-12-10 用户定：所有人都要看的信息发 Cindy 群，个人的事发个人飞书）：
+// main 变红、车道暂停超时、main 转绿恢复改发群「Mivo插件开发」。不写就是 null（照旧发飞书）。
+// 脚本模式的 Cindy 任务自己发不了群消息，所以只把群播报写进给伙伴的消息，由伙伴发。
+// group_id 必填（UUID）；name 可选字符串；mentions 可选，键是 GitHub 账号（匹配不分大小写，这里统一转小写），值是群成员 actor_id（UUID）。
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+export function toCindyGroupConfig(raw) {
+  if (raw === undefined || raw === null) return null
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('app.json.cindy_group 应为对象')
+  if (typeof raw.group_id !== 'string' || !UUID.test(raw.group_id.trim())) throw new Error(`app.json.cindy_group.group_id 应为 UUID，实际 ${JSON.stringify(raw.group_id)}`)
+  if (raw.name !== undefined && typeof raw.name !== 'string') throw new Error('app.json.cindy_group.name 应为字符串')
+  const rawMentions = raw.mentions === undefined ? {} : raw.mentions
+  if (!rawMentions || typeof rawMentions !== 'object' || Array.isArray(rawMentions)) throw new Error('app.json.cindy_group.mentions 应为对象')
+  const mentions = {}
+  for (const [login, actorId] of Object.entries(rawMentions)) {
+    if (typeof actorId !== 'string' || !UUID.test(actorId.trim())) throw new Error(`app.json.cindy_group.mentions.${login} 应为 UUID（群成员 actor_id），实际 ${JSON.stringify(actorId)}`)
+    mentions[login.toLowerCase()] = actorId.trim()
+  }
+  return { groupId: raw.group_id.trim(), name: raw.name?.trim() || null, mentions }
 }
 
 // 逐仓条目优先，没有再用这个 owner 的默认条目（PraiseZhu/*）；排除仓一律没有条目

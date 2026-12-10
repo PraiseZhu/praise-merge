@@ -82,7 +82,7 @@ export function toCauseLine({ repo, head, cause }) {
 // CI 红灯事件行（toEventLines 的一行解析后）→ 飞书正文。reason 的格式见 src/ci-watch.mjs：
 // main：`main <提交前 8 位> <失败项>`；集成分支：`<分支> <提交前 8 位> <失败项>（在用的 PR：#a、#b）`
 // 收件人可能是第一次收到这个机器人消息的同事（#53），正文写明弄红它的 PR、分支负责人，最后一行说明这是自动通知
-export function toCiRedText({ type, repo, branch, head, reason = '', cause, owners }) {
+export function toCiRedText({ type, repo, branch, head, reason = '', cause, owners }, { footer = '（合并伙伴自动通知，在这里回复没人收得到）' } = {}) {
   const short = String(head ?? '').slice(0, 8)
   let detail = String(reason)
   const prefix = `${branch} ${short} `
@@ -101,12 +101,12 @@ export function toCiRedText({ type, repo, branch, head, reason = '', cause, owne
     ...(type === 'integration_ci_red' && owners?.length ? [`分支负责人：${owners.join('、')}`] : []),
     `影响：${impact}`,
     `查看：https://github.com/${repo}/actions?query=branch%3A${encodeURIComponent(branch)}`,
-    '（合并伙伴自动通知，在这里回复没人收得到）',
+    footer,
   ].join('\n')
 }
 
 // 车道暂停超时事件（lane_pause_reminder，#64）→ 飞书正文（复用 Mivo 机器人发给用户）。
-export function toPauseReminderText({ repo, reason = '', since = '', prs = [] }) {
+export function toPauseReminderText({ repo, reason = '', since = '', prs = [] }, { footer = '（同一原因暂停超过 30 分钟仅提醒一次；合并伙伴自动通知，在这里回复没人收得到）' } = {}) {
   const waiting = prs.length ? prs.map((n) => `#${n}`).join('、') : '无'
   return [
     `合并车道暂停超时：${repo}`,
@@ -114,6 +114,6 @@ export function toPauseReminderText({ repo, reason = '', since = '', prs = [] })
     `开始时间：${since}`,
     `等待中的 PR：${waiting}`,
     `查看：https://github.com/${repo}/actions?query=branch%3Amain`,
-    '（同一原因暂停超过 30 分钟仅提醒一次；合并伙伴自动通知，在这里回复没人收得到）',
+    footer,
   ].join('\n')
 }

@@ -148,6 +148,9 @@ test('#32 SC4 连续多轮：暂停只叫醒一次；原因变了再发一次；
   withMainChecks(world, run(910, CODEQL, 'completed', 'failure'), run(920, CODEQL))
   const resumed = (await tick(env)).events
   assert.deepEqual(types(resumed).slice(0, 2), ['lane_resumed', 'merged'])
+  // 群播报（2026-12-10）靠这两个字段判断恢复前是不是因 main 检查没全绿暂停、并区分每次恢复
+  assert.match(resumed[0].reason, /^main_checks_not_green: /)
+  assert.ok(Number.isFinite(Date.parse(resumed[0].since)))
   assert.equal(lane(env).paused, undefined)
   assert.equal(directMerges(env).length, 1)
   assert.equal(item(env).status, 'merged')

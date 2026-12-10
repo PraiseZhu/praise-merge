@@ -92,7 +92,8 @@ export default {
     const notGreen = toNotGreenText(verdict)
     if (notGreen) return pause(`main_checks_not_green: ${mainSha.slice(0, 8)} ${notGreen}`, await mainRed(mainSha, ci))
     toMainRedEvents({ repo, laneState, sha: mainSha, ci })
-    const events = laneState.paused ? [{ type: 'lane_resumed', repo }] : []
+    // reason / since 是这次暂停的原因和开始时间：巡检脚本据此决定要不要发群播报、并生成每次恢复各不相同的幂等键
+    const events = laneState.paused ? [{ type: 'lane_resumed', repo, reason: laneState.paused, ...(laneState.pausedSince ? { since: laneState.pausedSince } : {}) }] : []
     delete laneState.paused
     delete laneState.pausedSince
     delete laneState.pauseReminded

@@ -20,6 +20,7 @@ import { toAppConfig } from '../src/policy.mjs'
 import { FEISHU_API, openFeishuSender } from '../src/feishu.mjs'
 import { sendRedNotices, toFeishuNote, toRedNoticePlan, toRoundFailure } from '../src/red-notice.mjs'
 import { PAUSE_REMINDER_TYPE, sendPauseReminders, toPauseFeishuNote, toPauseRoundFailure } from '../src/pause-notice.mjs'
+import { isGroupEvent, isMainResume, MAIN_RED_TYPE, toGroupBroadcast, toGroupSection } from '../src/group-notice.mjs'
 import { selectStateDir, createStore } from '../src/queue.mjs'
 
 const PROTOCOL = 'cindy-script/1'
@@ -75,7 +76,8 @@ function runTickOnce(env) {
 
 // CI 变红（#48）与车道暂停超时（#64）：脚本已用飞书「Mivo」机器人发过，给伙伴的消息里写明每条的结果，伙伴在会话里转告（暂停超时还通知带 notify_session 的 lead）
 // feishu：notifyCiRed / notifyPauseReminders 的返回值汇总；这一轮没有要发飞书的事件时不传
-export function toPartnerMessage(lines, { shadow, feishu = null }) {
+// group：toGroupBroadcast 的返回值列表（配了 cindy_group 时的群播报），groupName 是群名；groupNote：群配置读不到或格式错时的一行原因
+export function toPartnerMessage(lines, { shadow, feishu = null, group = [], groupName = null, groupNote = null }) {
   const notes = (feishu ?? []).map((item) => (item.kind === 'pause_reminder' ? toPauseFeishuNote(item) : toFeishuNote(item)))
   return [
     `praise-merge 事件（${lines.length} 条${shadow ? '，影子模式' : ''}）`,
@@ -84,17 +86,38 @@ export function toPartnerMessage(lines, { shadow, feishu = null }) {
     '```',
     '按 praise-merge 仓 docs/operations.md「伙伴怎么处理事件」通知用户。',
     ...notes,
+    ...(groupNote ? [groupNote] : []),
+    ...group.map((b) => toGroupSection(b, groupName)),
   ].join('\n')
 }
 
-function readFeishuConfig(env) {
+// 读一次 app.json，同时给出飞书配置和群配置。群配置写坏时不能连累飞书：飞书部分按去掉 cindy_group 的内容再解析一次，群部分报错误原因。
+// 返回 { feishu, feishuError, group, groupError }：feishuError 是 not-configured / config-unreadable；groupError 是给人看的一句原因，没写群配置时两者都是 null
+function readAppConfig(env) {
+  let raw
   try {
     const configDir = env.PRAISE_MERGE_CONFIG || join(root, 'config')
-    const feishu = toAppConfig(JSON.parse(readFileSync(join(configDir, 'app.json'), 'utf8'))).feishu
-    return feishu ? { feishu, error: null } : { feishu: null, error: 'not-configured' }
+    raw = JSON.parse(readFileSync(join(configDir, 'app.json'), 'utf8'))
   } catch {
-    return { feishu: null, error: 'config-unreadable' }
+    return { feishu: null, feishuError: 'config-unreadable', group: null, groupError: 'app.json 读不到或不是合法 JSON' }
   }
+  try {
+    const app = toAppConfig(raw)
+    return { feishu: app.feishu, feishuError: app.feishu ? null : 'not-configured', group: app.cindyGroup, groupError: null }
+  } catch (err) {
+    let groupError = err.message
+    try {
+      const feishu = toAppConfig({ ...raw, cindy_group: undefined }).feishu
+      return { feishu, feishuError: feishu ? null : 'not-configured', group: null, groupError }
+    } catch {
+      return { feishu: null, feishuError: 'config-unreadable', group: null, groupError }
+    }
+  }
+}
+
+function readFeishuConfig(env) {
+  const { feishu, feishuError } = readAppConfig(env)
+  return feishu ? { feishu, error: null } : { feishu: null, error: feishuError }
 }
 
 // 同轮飞书统一发送（#48、#53、#64）：CI 红灯与车道暂停超时共享一次配置读取、一次钥匙串读取、一次 openFeishuSender
@@ -167,13 +190,23 @@ async function main() {
   const parsed = lines.map((line) => JSON.parse(line))
   const red = parsed.filter((ev) => RED_EVENT_TYPES.has(ev.type))
   const pauseReminders = parsed.filter((ev) => ev.type === PAUSE_REMINDER_TYPE)
-  const feishu = red.length || pauseReminders.length ? await notifyFeishu({ env, red, reminders: pauseReminders }) : null
+  // 2026-12-10 起：配了 cindy_group 时，main 变红、暂停超时、main 恢复发 Cindy 群（由伙伴发，这里只生成群播报）；集成分支变红照旧发飞书。
+  // 群配置读不到或格式错时，变红和暂停超时仍按飞书处理，并在给伙伴的消息里写一行原因，不静默吞掉通知
+  const resumed = parsed.filter(isMainResume)
+  const app = red.some((ev) => ev.type === MAIN_RED_TYPE) || pauseReminders.length || resumed.length ? readAppConfig(env) : null
+  const groupCfg = app?.group ?? null
+  const groupNote = app?.groupError ? `Cindy 群播报没配好（${app.groupError}）：main 变红和暂停超时已改按飞书处理，main 恢复这一轮没有群播报。` : null
+  const group = groupCfg ? parsed.filter(isGroupEvent).map((ev) => toGroupBroadcast(ev, groupCfg)) : []
+  const feishuRed = groupCfg ? red.filter((ev) => ev.type !== MAIN_RED_TYPE) : red
+  const feishuReminders = groupCfg ? [] : pauseReminders
+  const feishu = feishuRed.length || feishuReminders.length ? await notifyFeishu({ env, red: feishuRed, reminders: feishuReminders }) : null
   if (feishu) summary.feishu = feishu
+  if (group.length) summary.group = group.length
 
   if (lines.length > 0) {
     const target = env.PRAISE_MERGE_PARTNER_SESSION || context.targetSessionId || context.target_session_id
     if (!target) throw new Error('不知道该叫醒哪个伙伴：没设 PRAISE_MERGE_PARTNER_SESSION，宿主 context 里也没有绑定任务')
-    const receipt = await channel.call('sessions.dispatch', { target_session_id: target, message: toPartnerMessage(lines, { shadow: summary.shadow, feishu }) })
+    const receipt = await channel.call('sessions.dispatch', { target_session_id: target, message: toPartnerMessage(lines, { shadow: summary.shadow, feishu, group, groupName: groupCfg?.name, groupNote }) })
     summary.dispatched = receipt?.target_session_id === target
   }
   channel.complete(JSON.stringify(summary))
