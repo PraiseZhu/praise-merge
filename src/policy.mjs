@@ -127,7 +127,19 @@ function toAutoIntake(name, entry, mivoIntegration) {
   return { authors: [...raw.authors], label: raw.label, bases: [...bases], labelActors: [...actors], orderLineAuthors: [...orderLineAuthors] }
 }
 
-export function toAppConfig(raw) {
+// 通知配置（feishu、cindy_group）：strictNotify 为 false 时写坏按没配（null）处理，不抛错。
+// 主引擎和 close-linked-issues / daily-check / shadow-report 都不用这两段（发通知的是 scripts/cindy-tick.mjs，它自己读、自己兜底），
+// 不能因为它们写坏就停掉合并；doctor 用默认的严格模式照样报错
+function toOptionalNotify(parse, raw, strictNotify) {
+  if (strictNotify) return parse(raw)
+  try {
+    return parse(raw)
+  } catch {
+    return null
+  }
+}
+
+export function toAppConfig(raw, { strictNotify = true } = {}) {
   if (!raw || typeof raw !== 'object') throw new Error('app.json 不是对象')
   if (!Number.isInteger(raw.app_id)) throw new Error('app.json.app_id 应为整数')
   if (typeof raw.key_path !== 'string' || !raw.key_path) throw new Error('app.json.key_path 缺失')
@@ -138,7 +150,7 @@ export function toAppConfig(raw) {
     installations[owner.toLowerCase()] = id
   }
   // 影子模式默认开：只有显式写 false 才真的写 GitHub
-  return { appId: raw.app_id, keyPath: raw.key_path, installations, shadow: raw.shadow !== false, feishu: toFeishuConfig(raw.feishu) }
+  return { appId: raw.app_id, keyPath: raw.key_path, installations, shadow: raw.shadow !== false, feishu: toOptionalNotify(toFeishuConfig, raw.feishu, strictNotify), cindyGroup: toOptionalNotify(toCindyGroupConfig, raw.cindy_group, strictNotify) }
 }
 
 // app.json 可选的 feishu 段（#48）：CI 变红时用飞书「Mivo」机器人发私聊。不写就是 null（不发飞书）；
@@ -160,6 +172,26 @@ export function toFeishuConfig(raw) {
   return { appId: raw.app_id.trim(), keychainService: raw.keychain_service.trim(), keychainAccount: raw.keychain_account.trim(), toEmail: raw.to_email.trim(), rosterFiles: [...rosterFiles] }
 }
 
+// app.json 可选的 cindy_group 段（2026-12-10 用户定：所有人都要看的信息发 Cindy 群，个人的事发个人飞书）：
+// main 变红、车道暂停超时、main 转绿恢复改发群「Mivo插件开发」。不写就是 null（照旧发飞书）。
+// 脚本模式的 Cindy 任务自己发不了群消息，所以只把群播报写进给伙伴的消息，由伙伴发。
+// group_id 必填（UUID）；name 可选字符串；mentions 可选，键是 GitHub 账号（匹配不分大小写，这里统一转小写），值是群成员 actor_id（UUID）。
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+export function toCindyGroupConfig(raw) {
+  if (raw === undefined || raw === null) return null
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('app.json.cindy_group 应为对象')
+  if (typeof raw.group_id !== 'string' || !UUID.test(raw.group_id.trim())) throw new Error(`app.json.cindy_group.group_id 应为 UUID，实际 ${JSON.stringify(raw.group_id)}`)
+  if (raw.name !== undefined && typeof raw.name !== 'string') throw new Error('app.json.cindy_group.name 应为字符串')
+  const rawMentions = raw.mentions === undefined ? {} : raw.mentions
+  if (!rawMentions || typeof rawMentions !== 'object' || Array.isArray(rawMentions)) throw new Error('app.json.cindy_group.mentions 应为对象')
+  const mentions = {}
+  for (const [login, actorId] of Object.entries(rawMentions)) {
+    if (typeof actorId !== 'string' || !UUID.test(actorId.trim())) throw new Error(`app.json.cindy_group.mentions.${login} 应为 UUID（群成员 actor_id），实际 ${JSON.stringify(actorId)}`)
+    mentions[login.toLowerCase()] = actorId.trim()
+  }
+  return { groupId: raw.group_id.trim(), name: raw.name?.trim() || null, mentions }
+}
+
 // 逐仓条目优先，没有再用这个 owner 的默认条目（PraiseZhu/*）；排除仓一律没有条目
 export function selectRepoPolicy(policy, repo) {
   const key = repo.toLowerCase()
@@ -167,7 +199,7 @@ export function selectRepoPolicy(policy, repo) {
   return policy.repos[key] ?? policy.defaults?.[key.split('/')[0]] ?? null
 }
 
-export function readConfig(configDir) {
+export function readConfig(configDir, opts) {
   const read = (file) => JSON.parse(readFileSync(join(configDir, file), 'utf8'))
-  return { app: toAppConfig(read('app.json')), policy: toPolicy(read('policy.json')) }
+  return { app: toAppConfig(read('app.json'), opts), policy: toPolicy(read('policy.json')) }
 }

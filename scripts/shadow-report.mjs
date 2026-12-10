@@ -78,7 +78,7 @@ const isMain = () => process.argv[1] && realpathSync(process.argv[1]) === realpa
 if (isMain()) {
   const i = process.argv.indexOf('--config')
   const configDir = i >= 0 ? process.argv[i + 1] : process.env.PRAISE_MERGE_CONFIG || join(dirname(fileURLToPath(import.meta.url)), '..', 'config')
-  const { app } = readConfig(configDir)
+  const { app } = readConfig(configDir, { strictNotify: false })
   buildShadowReport({ stateDir: selectStateDir(), clientFor: createClientFactory({ ...app, shadow: true }) }).then((r) => {
     process.stdout.write(`${process.argv.includes('--json') ? JSON.stringify(r) : toReportMarkdown(r)}\n`)
   }, (err) => {

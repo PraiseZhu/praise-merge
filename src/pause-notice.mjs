@@ -59,11 +59,13 @@ function readRequestFiles(stateDir) {
 
 export const toPauseRoundFailure = (reminders, code) => reminders.map((ev) => ({ kind: 'pause_reminder', repo: ev.repo, to: null, status: 'failed', code }))
 
-export async function sendPauseReminders({ reminders, sender, toEmail }) {
+// onDelivered(ev)（可选）：这条提醒发出去时按事件对象回调
+export async function sendPauseReminders({ reminders, sender, toEmail, footer, onDelivered }) {
   const results = []
   for (const ev of reminders) {
-    const sent = await sender.send(toEmail, toPauseReminderText(ev))
+    const sent = await sender.send(toEmail, toPauseReminderText(ev, footer ? { footer } : undefined))
     results.push({ kind: 'pause_reminder', repo: ev.repo, to: null, ...sent })
+    if (sent.status === 'sent') onDelivered?.(ev)
   }
   return results
 }

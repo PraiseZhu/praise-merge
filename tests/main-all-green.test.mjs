@@ -148,9 +148,54 @@ test('#32 SC4 连续多轮：暂停只叫醒一次；原因变了再发一次；
   withMainChecks(world, run(910, CODEQL, 'completed', 'failure'), run(920, CODEQL))
   const resumed = (await tick(env)).events
   assert.deepEqual(types(resumed).slice(0, 2), ['lane_resumed', 'merged'])
+  // 群播报（2026-12-10）靠这三个字段判断恢复前是不是因 main 检查没全绿暂停、是否发过告警、并区分每次恢复
+  assert.match(resumed[0].reason, /^main_checks_not_green: /)
+  assert.ok(Number.isFinite(Date.parse(resumed[0].since)))
+  assert.equal(resumed[0].alerted, true)
   assert.equal(lane(env).paused, undefined)
   assert.equal(directMerges(env).length, 1)
   assert.equal(item(env).status, 'merged')
+})
+
+test('正常合入跑完绿色 CI（从未变红也未暂停超时）产生的 lane_resumed 不带 alerted；暂停超时后换原因再恢复仍带 alerted', async () => {
+  const world = noQueue()
+  world.mainRuns[MIVO_MAIN] = { status: 'in_progress', conclusion: null }
+  const env = await makeMivoEnv({ world })
+  seedMivoItem(env.store)
+  const t0 = Date.parse('2026-12-10T10:00:00.000Z')
+  await runTick({ ...env, now: t0 })
+  world.mainRuns[MIVO_MAIN] = { status: 'completed', conclusion: 'success' }
+  const normal = await runTick({ ...env, now: t0 + 5 * 60_000 })
+  const normalResumed = normal.events.find((e) => e.type === 'lane_resumed')
+  assert.ok(normalResumed)
+  assert.equal(normalResumed.alerted, undefined)
+
+  // 暂停超过 30 分钟触发 lane_pause_reminder，即使期间原因变化、且从未 main_ci_red，恢复仍带 alerted
+  world.mainRuns[MIVO_MAIN] = { status: 'in_progress', conclusion: null }
+  await runTick({ ...env, now: t0 + 10 * 60_000 })
+  const reminded = await runTick({ ...env, now: t0 + 41 * 60_000 })
+  assert.ok(reminded.events.some((e) => e.type === 'lane_pause_reminder'))
+  world.mainRuns[MIVO_MAIN] = { status: 'completed', conclusion: 'success' }
+  world.branchChecks[MIVO_MAIN] = [...greenBranchChecks(), run(999, CODEQL, 'in_progress')]
+  await runTick({ ...env, now: t0 + 42 * 60_000 })
+  world.branchChecks[MIVO_MAIN] = greenBranchChecks()
+  const alerted = await runTick({ ...env, now: t0 + 43 * 60_000 })
+  const alertedResumed = alerted.events.find((e) => e.type === 'lane_resumed')
+  assert.equal(alertedResumed?.alerted, true)
+})
+
+test('升级前的车道状态只有 pauseReminded（发过暂停超时提醒），恢复前换了暂停原因，恢复时仍带 alerted', async () => {
+  const world = noQueue()
+  world.mainRuns[MIVO_MAIN] = { status: 'in_progress', conclusion: null }
+  const env = await makeMivoEnv({ world })
+  seedMivoItem(env.store)
+  const t0 = Date.parse('2026-12-10T10:00:00.000Z')
+  env.store.saveLanes({ [MIVO]: { paused: 'main_ci_not_success: aaaaaaaa queued/null', pausedSince: new Date(t0 - 50 * 60_000).toISOString(), pauseReminded: true } })
+  const changed = await runTick({ ...env, now: t0 })
+  assert.deepEqual(types(changed.events), ['lane_paused'], '原因变了')
+  world.mainRuns[MIVO_MAIN] = { status: 'completed', conclusion: 'success' }
+  const resumed = (await runTick({ ...env, now: t0 + 60_000 })).events.find((e) => e.type === 'lane_resumed')
+  assert.equal(resumed?.alerted, true)
 })
 
 test('#32 SC4 ci.yml 还在跑时原因保持 main_ci_not_success；ci.yml 成功后才看全部检查', async () => {

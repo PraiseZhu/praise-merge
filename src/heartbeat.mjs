@@ -11,6 +11,12 @@ export function readHeartbeat(stateDir) {
   return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null
 }
 
+export function writeHeartbeat(stateDir, heartbeat) {
+  const file = join(stateDir, 'heartbeat.json')
+  writeFileSync(`${file}.tmp-${process.pid}`, `${JSON.stringify(heartbeat, null, 2)}\n`)
+  renameSync(`${file}.tmp-${process.pid}`, file)
+}
+
 // 写本轮心跳，返回 { heartbeat, alerts }
 export function recordRound(stateDir, { ok, error = null }, now = Date.now()) {
   const prev = readHeartbeat(stateDir)
@@ -20,9 +26,7 @@ export function recordRound(stateDir, { ok, error = null }, now = Date.now()) {
     lastError: ok ? null : String(error).slice(0, 300),
     consecutiveFailures: ok ? 0 : (prev?.consecutiveFailures ?? 0) + 1,
   }
-  const file = join(stateDir, 'heartbeat.json')
-  writeFileSync(`${file}.tmp-${process.pid}`, `${JSON.stringify(heartbeat, null, 2)}\n`)
-  renameSync(`${file}.tmp-${process.pid}`, file)
+  writeHeartbeat(stateDir, heartbeat)
 
   const alerts = []
   if (prev && now - Date.parse(prev.lastRunAt) > GAP_MS) {

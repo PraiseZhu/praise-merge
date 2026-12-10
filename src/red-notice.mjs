@@ -73,13 +73,15 @@ export const toRoundFailure = (red, code) => red.map((ev) => ({ branch: ev.branc
  * 兜底收件人自己就是通知对象时只收这一条，不重复发。
  * 返回逐条结果 { branch, to, status, code?, fallback?, culpritUnknown?, missed? }：to 是 GitHub 账号；
  * 发给兜底收件人、且他不是通知对象时 to 为 null、fallback 为 true；missed 是这条消息替谁转的，culpritUnknown 表示没查到是谁弄红的。
+ * onDelivered(ev)（可选）：这条红灯算送达时调用——不用转给兜底时通知对象全发出去了，要转给兜底时兜底那条发出去了。
+ * 按事件对象回调，不靠结果里的 branch 反查（两个仓都叫 main，同一事件也有多条结果）。
  */
-export async function sendRedNotices({ red, plans, sender, fallbackEmail }) {
+export async function sendRedNotices({ red, plans, sender, fallbackEmail, footer, onDelivered }) {
   const results = []
   const fallbackKey = fallbackEmail.toLowerCase()
   for (const [i, ev] of red.entries()) {
     const { direct, missed, culpritUnknown } = plans[i]
-    const body = toCiRedText(ev)
+    const body = toCiRedText(ev, footer ? { footer } : undefined)
     const stillMissed = [...missed]
     let fallbackLogin = null
     for (const { login, email } of direct) {
@@ -91,10 +93,14 @@ export async function sendRedNotices({ red, plans, sender, fallbackEmail }) {
       results.push({ branch: ev.branch, to: login, ...sent })
       if (sent.status !== 'sent') stillMissed.push({ login, reason: sent.code })
     }
-    if (fallbackLogin === null && stillMissed.length === 0 && !culpritUnknown) continue
+    if (fallbackLogin === null && stillMissed.length === 0 && !culpritUnknown) {
+      if (direct.length) onDelivered?.(ev)
+      continue
+    }
     const note = toForwardNote({ missed: stillMissed, culpritUnknown })
     const sent = await sender.send(fallbackEmail, note ? `${note}\n${body}` : body)
     results.push({ branch: ev.branch, to: fallbackLogin, ...sent, ...(fallbackLogin === null ? { fallback: true } : {}), ...(culpritUnknown ? { culpritUnknown: true } : {}), ...(stillMissed.length ? { missed: stillMissed } : {}) })
+    if (sent.status === 'sent') onDelivered?.(ev)
   }
   return results
 }
