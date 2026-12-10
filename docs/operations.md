@@ -214,8 +214,8 @@ mention_actor_ids: ["<actor_id>"]
 - **怎么发**：`cindy_helper` 的 `call_tool`，name 为 `send_group_message`，args：`group_id`、`text`（正文原样，不改写、不加字）、`as_teammate: true`、`idempotency_key`、`mention_actor_ids`（段里是 `[]` 就传空数组或不传）。发成功后在会话里一句话告诉用户发到了群。
 - **幂等键**：只含 `[a-zA-Z0-9_.:-]`，`/` 等换成 `.`，最长 160。main 变红 `pm.main-red.<仓>.<head 前 12 位>`，暂停超时 `pm.pause.<仓>.<since>`，恢复 `pm.resumed.<仓>.<这次暂停的 since>`。同一事件每次生成的键相同。
 - **@ 谁**：只有 main 变红 @ 弄红它的 PR 作者（`cause.author`；机器人账号跳过），按 `mentions` 对到 `actor_id`；对不上的账号写在「没 @ 到」一行。暂停超时和恢复不 @ 人。
-- **发送失败怎么办**：在会话里写明错误码告诉用户，**不改用用户身份发、不改发飞书**。超时或结果不明时，用同一个 `idempotency_key` 重试一次（键相同，不会发重）。如果是脚本叫醒伙伴（`sessions.dispatch`）本身失败，巡检脚本会把未发送的 `main_ci_red` 和 `lane_pause_reminder` 立即改走飞书兜底，未送达的事件保留在状态目录 `pending-dispatch.json` 下一轮重派，并把心跳记为失败。
-- **群配置写坏或读不到**：主引擎（`bin/praise-merge tick`）照常运行不中断（`doctor` 仍会报配置错），脚本也不吞通知：`main_ci_red` 和暂停超时仍按飞书发，给伙伴的消息里写一行「Cindy 群播报没配好（原因）」，这一轮的恢复没有群播报。`feishu` 字段写坏不影响合法的 `cindy_group` 群播报。
+- **发送失败怎么办**：在会话里写明错误码告诉用户，**不改用用户身份发、不改发飞书**。超时或结果不明时，用同一个 `idempotency_key` 重试一次（键相同，不会发重）。如果是脚本叫醒伙伴（`sessions.dispatch`）本身失败，巡检脚本会把未发送的 `main_ci_red` 和 `lane_pause_reminder` 立即改走飞书兜底，并把心跳记为失败。飞书送达按事件逐条判断（兜底收件人那条发出去、或不用兜底时通知对象全发出去才算）：没送达的事件保留在状态目录 `pending-dispatch.json` 下一轮重派；送达了但带 `notifySessions` 的暂停超时也保留，只为让伙伴通知 lead，文件里记为飞书已送达，之后每轮不再发飞书、也不再进群播报，伙伴消息里会写一行「飞书上一轮已发给用户」。
+- **通知配置写坏或读不到**：`cindy_group` 或 `feishu` 写坏时，主引擎（`bin/praise-merge tick`）、`close-linked-issues`、`daily-check`、`shadow-report` 都照常运行不中断（它们不用这两段；`doctor` 仍会报配置错）。巡检脚本也不吞通知：群配置坏时 `main_ci_red` 和暂停超时仍按飞书发，给伙伴的消息里写一行「Cindy 群播报没配好（原因）」，这一轮的恢复没有群播报；`feishu` 坏时合法的 `cindy_group` 群播报照发，只有要走飞书的那几条记 `config-unreadable`。
 
 ### CI 变红飞书通知（2026-11-12 起，PraiseZhu/praise-merge#48）
 

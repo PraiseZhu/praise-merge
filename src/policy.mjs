@@ -127,16 +127,19 @@ function toAutoIntake(name, entry, mivoIntegration) {
   return { authors: [...raw.authors], label: raw.label, bases: [...bases], labelActors: [...actors], orderLineAuthors: [...orderLineAuthors] }
 }
 
-function toOptionalCindyGroup(raw, strictGroup) {
-  if (strictGroup) return toCindyGroupConfig(raw)
+// 通知配置（feishu、cindy_group）：strictNotify 为 false 时写坏按没配（null）处理，不抛错。
+// 主引擎和 close-linked-issues / daily-check / shadow-report 都不用这两段（发通知的是 scripts/cindy-tick.mjs，它自己读、自己兜底），
+// 不能因为它们写坏就停掉合并；doctor 用默认的严格模式照样报错
+function toOptionalNotify(parse, raw, strictNotify) {
+  if (strictNotify) return parse(raw)
   try {
-    return toCindyGroupConfig(raw)
+    return parse(raw)
   } catch {
     return null
   }
 }
 
-export function toAppConfig(raw, { strictGroup = true } = {}) {
+export function toAppConfig(raw, { strictNotify = true } = {}) {
   if (!raw || typeof raw !== 'object') throw new Error('app.json 不是对象')
   if (!Number.isInteger(raw.app_id)) throw new Error('app.json.app_id 应为整数')
   if (typeof raw.key_path !== 'string' || !raw.key_path) throw new Error('app.json.key_path 缺失')
@@ -147,7 +150,7 @@ export function toAppConfig(raw, { strictGroup = true } = {}) {
     installations[owner.toLowerCase()] = id
   }
   // 影子模式默认开：只有显式写 false 才真的写 GitHub
-  return { appId: raw.app_id, keyPath: raw.key_path, installations, shadow: raw.shadow !== false, feishu: toFeishuConfig(raw.feishu), cindyGroup: toOptionalCindyGroup(raw.cindy_group, strictGroup) }
+  return { appId: raw.app_id, keyPath: raw.key_path, installations, shadow: raw.shadow !== false, feishu: toOptionalNotify(toFeishuConfig, raw.feishu, strictNotify), cindyGroup: toOptionalNotify(toCindyGroupConfig, raw.cindy_group, strictNotify) }
 }
 
 // app.json 可选的 feishu 段（#48）：CI 变红时用飞书「Mivo」机器人发私聊。不写就是 null（不发飞书）；

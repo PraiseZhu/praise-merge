@@ -30,7 +30,7 @@ if (isMain()) {
   const configDir = i >= 0 ? process.argv[i + 1] : process.env.PRAISE_MERGE_CONFIG || join(root, 'config')
   ;(async () => {
     const doctorResults = await runDoctor({ configDir })
-    const { app } = readConfig(configDir, { strictGroup: false })
+    const { app } = readConfig(configDir, { strictNotify: false })
     const main = await createClientFactory({ ...app, shadow: true })('PraiseZhu/praise-merge').request('GET', '/repos/PraiseZhu/praise-merge/commits/main')
     const versionFile = join(root, 'VERSION')
     const version = existsSync(versionFile) ? readFileSync(versionFile, 'utf8').trim() : null

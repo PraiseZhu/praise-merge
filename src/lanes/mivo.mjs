@@ -58,6 +58,8 @@ export default {
     }
     const pause = (reason, red = []) => {
       const events = []
+      // 升级前落盘的 lanes.json 只有 pauseReminded（发过暂停超时提醒）：先记进 pauseAlerted，下面换原因删掉 pauseReminded 时不丢
+      if (laneState.pauseReminded) laneState.pauseAlerted = true
       if (laneState.paused !== reason) {
         events.push({ type: 'lane_paused', repo, reason })
         laneState.paused = reason

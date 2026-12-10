@@ -2,7 +2,7 @@
 // 脚本只生成「群播报」写进给伙伴的消息，由伙伴调 send_group_message 发；没配 cindy_group 时和以前完全一样。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import { createInterface } from 'node:readline'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -11,6 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { toAppConfig, toCindyGroupConfig } from '../src/policy.mjs'
 import { toCiRedText, toPauseReminderText } from '../src/feishu.mjs'
 import { isMainResume, toGroupBroadcast, toIdempotencyKey } from '../src/group-notice.mjs'
+import { sendRedNotices } from '../src/red-notice.mjs'
 import { toPartnerMessage } from '../scripts/cindy-tick.mjs'
 import { runDoctor } from '../scripts/doctor.mjs'
 import { makePrivateKey, makeTempDir } from './helpers/fake-github.mjs'
@@ -45,6 +46,51 @@ test('cindy_group 配置：缺 group_id、group_id 或 mentions 的值不是 UUI
   assert.throws(() => toCindyGroupConfig({ group_id: GROUP, mentions: [] }), /cindy_group\.mentions 应为对象/)
   assert.throws(() => toCindyGroupConfig({ group_id: GROUP, name: 5 }), /cindy_group\.name/)
   assert.throws(() => toCindyGroupConfig('x'), /cindy_group 应为对象/)
+})
+
+test('通知配置非严格模式（主引擎等用）：feishu 或 cindy_group 写坏按没配处理、另一段照常解析；默认严格模式（doctor 用）照样报错', () => {
+  const base = { app_id: 1, key_path: '/k', installations: { x: 2 } }
+  const badFeishu = { ...base, feishu: { app_id: '' }, cindy_group: GROUP_CFG }
+  assert.throws(() => toAppConfig(badFeishu), /app\.json\.feishu\.app_id/)
+  const lenient = toAppConfig(badFeishu, { strictNotify: false })
+  assert.equal(lenient.feishu, null)
+  assert.equal(lenient.cindyGroup.groupId, GROUP)
+  const badGroup = toAppConfig({ ...base, cindy_group: { group_id: 'oops' } }, { strictNotify: false })
+  assert.equal(badGroup.cindyGroup, null)
+})
+
+test('影子报告：feishu、cindy_group 都写坏时照常出报告（它不用这两段）', () => {
+  const dir = writeConfig({ cindy_group: { group_id: 'oops' } }, { feishu: { app_id: '' } })
+  const res = spawnSync(process.execPath, [join(root, 'scripts', 'shadow-report.mjs'), '--config', dir, '--json'], { env: { ...process.env, PRAISE_MERGE_STATE: makeTempDir() }, encoding: 'utf8', timeout: 20_000 })
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(JSON.parse(res.stdout).day, 0)
+})
+
+test('红灯送达判定按事件逐条回调：两个仓的 main 一成一败只回调成功那条；通知对象有人没发出去、转兜底也失败时不算送达', async () => {
+  const OTHER = 'xindong/mivo-canvas-plugin'
+  const failing = new Set()
+  const sender = { send: async (email) => (failing.has(email) ? { status: 'failed', code: 'send-99999' } : { status: 'sent' }) }
+  const fallbackEmail = 'me@example.invalid'
+  const evA = { ...MAIN_RED }
+  const evB = { ...MAIN_RED, repo: OTHER, cause: { ...MAIN_RED.cause, author: 'bob' } }
+  const plans = [
+    { direct: [{ login: 'alice', email: 'alice@example.invalid' }], missed: [], culpritUnknown: false },
+    { direct: [{ login: 'bob', email: 'bob@example.invalid' }], missed: [], culpritUnknown: false },
+  ]
+  failing.add('bob@example.invalid').add(fallbackEmail)
+  const delivered = []
+  const results = await sendRedNotices({ red: [evA, evB], plans, sender, fallbackEmail, onDelivered: (ev) => delivered.push(ev) })
+  assert.deepEqual(delivered, [evA], '只有 A 仓送达；B 仓和兜底都没发出去')
+  assert.ok(results.some((r) => r.branch === 'main' && r.status === 'sent'), '结果里确实有一条 main 发出去了（旧判定会因此误判 B 也送达）')
+
+  // 同一条集成分支红灯：alice 发出去、bob 和兜底都失败 → 不算送达；兜底发出去 → 算送达
+  const plan = { direct: [{ login: 'alice', email: 'alice@example.invalid' }, { login: 'bob', email: 'bob@example.invalid' }], missed: [], culpritUnknown: false }
+  const partial = []
+  await sendRedNotices({ red: [INT_RED], plans: [plan], sender, fallbackEmail, onDelivered: (ev) => partial.push(ev) })
+  assert.deepEqual(partial, [])
+  failing.delete(fallbackEmail)
+  await sendRedNotices({ red: [INT_RED], plans: [plan], sender, fallbackEmail, onDelivered: (ev) => partial.push(ev) })
+  assert.deepEqual(partial, [INT_RED])
 })
 
 // 正文、@、幂等键
@@ -122,7 +168,8 @@ test('给伙伴的消息：每条群播报一段，格式固定；没有群播�
 
 // 脚本入口（扮演 Cindy 宿主，飞书用本机假服务器）
 
-async function withFeishuServer(fn) {
+// failWhen(text)：返回 true 的消息按飞书报错（code 99999）回，用来模拟部分发送失败；失败的请求也记进 calls
+async function withFeishuServer(fn, { failWhen = () => false } = {}) {
   const calls = []
   const server = createServer((req, res) => {
     let body = ''
@@ -131,8 +178,10 @@ async function withFeishuServer(fn) {
       const path = req.url.split('?')[0]
       const parsed = JSON.parse(body || '{}')
       calls.push({ path, body: parsed })
+      const failed = path === '/im/v1/messages' && failWhen(JSON.parse(parsed.content).text)
       const data = path.endsWith('/tenant_access_token/internal') ? { code: 0, tenant_access_token: 'tok' }
-        : path.endsWith('/batch_get_id') ? { code: 0, data: { user_list: parsed.emails.map((email) => ({ email, user_id: `ou_${email.split('@')[0]}` })) } } : { code: 0 }
+        : path.endsWith('/batch_get_id') ? { code: 0, data: { user_list: parsed.emails.map((email) => ({ email, user_id: `ou_${email.split('@')[0]}` })) } }
+          : failed ? { code: 99999, msg: 'fake failure' } : { code: 0 }
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(data))
     })
   })
@@ -310,6 +359,26 @@ test('脚本入口：真实 bin/praise-merge tick 在 cindy_group 写错时不�
       assert.ok(sendsOf(calls).some((t) => t.includes('Mivo CI 变红：main')), '真实入口下 main 变红照常退回飞书')
       assert.match(message, /Cindy 群播报没配好（app\.json\.cindy_group\.group_id 应为 UUID/)
     })
+
+    // 反过来：feishu 写坏、cindy_group 合法，真实主引擎照常跑完，main 变红进群播报
+    await withFeishuServer(async ({ api, calls }) => {
+      const stateDir = makeTempDir()
+      writeFileSync(join(stateDir, 'lanes.json'), JSON.stringify({ [MIVO]: { checkedMainSha: '0'.repeat(40) } }))
+      const { code, stderr, message, summary } = await runAsHost({
+        stateDir,
+        extraEnv: {
+          PRAISE_MERGE_CONFIG: writeConfig({ cindy_group: GROUP_CFG }, { keyPath, feishu: { app_id: '' } }),
+          PRAISE_MERGE_FEISHU_API: api,
+          NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
+        },
+      })
+      assert.equal(code, 0, stderr)
+      assert.equal(summary.ok, true)
+      assert.equal(summary.group, 1)
+      assert.equal(calls.length, 0)
+      assert.match(message, /【群播报】[\s\S]*Mivo CI 变红：main/)
+      assert.ok(!message.includes('Cindy 群播报没配好'))
+    })
   } finally {
     ghServer.close()
   }
@@ -349,7 +418,8 @@ test('脚本入口：sessions.dispatch 失败时 main_ci_red 与暂停超时立�
     assert.equal(hb1.lastResult, 'error')
     assert.equal(hb1.consecutiveFailures, 1)
     const pending1 = JSON.parse(readFileSync(join(stateDir, 'pending-dispatch.json'), 'utf8'))
-    assert.deepEqual(pending1.map((l) => JSON.parse(l).type), ['lane_resumed'])
+    assert.deepEqual(pending1.lines.map((l) => JSON.parse(l).type), ['lane_resumed'])
+    assert.deepEqual(pending1.feishuSent, [])
 
     // 下一轮 tick 无新事件，sessions.dispatch 恢复后重派之前未送达的 lane_resumed 并清掉 pending 文件
     const r2 = await runAsHost({
@@ -376,7 +446,7 @@ test('脚本入口：sessions.dispatch 失败时 main_ci_red 与暂停超时立�
   })
   assert.equal(closed.code, 1)
   assert.equal(JSON.parse(readFileSync(join(stateDir, 'heartbeat.json'), 'utf8')).consecutiveFailures, 1)
-  assert.deepEqual(JSON.parse(readFileSync(join(stateDir, 'pending-dispatch.json'), 'utf8')).map((l) => JSON.parse(l).type), ['main_ci_red'])
+  assert.deepEqual(JSON.parse(readFileSync(join(stateDir, 'pending-dispatch.json'), 'utf8')).lines.map((l) => JSON.parse(l).type), ['main_ci_red'])
   const recovered = await runAsHost({
     events: [],
     stateDir,
@@ -387,6 +457,56 @@ test('脚本入口：sessions.dispatch 失败时 main_ci_red 与暂停超时立�
   assert.equal(recovered.summary.group, 1)
   assert.match(recovered.message, /Mivo CI 变红：main/)
   assert.equal(existsSync(join(stateDir, 'pending-dispatch.json')), false)
+})
+
+test('脚本入口：带 notifySessions 的暂停超时在叫醒失败时只发一次飞书；之后每轮重派只为通知 lead，不再发飞书也不进群播报', async () => {
+  const PAUSE_LEAD = { ...PAUSE, notifySessions: [{ session: 'lead-1', prs: [7] }] }
+  const pauseSends = (calls) => sendsOf(calls).filter((t) => t.includes('合并车道暂停超时')).length
+  // 配了群：连续两轮叫醒失败，第三轮恢复
+  await withFeishuServer(async ({ api, calls }) => {
+    const stateDir = makeTempDir()
+    const extraEnv = { PRAISE_MERGE_CONFIG: writeConfig({ cindy_group: GROUP_CFG }), PRAISE_MERGE_FEISHU_API: api }
+    await runAsHost({ events: [PAUSE_LEAD], stateDir, dispatchMode: 'error', keepStdinOpen: true, extraEnv })
+    const pending = JSON.parse(readFileSync(join(stateDir, 'pending-dispatch.json'), 'utf8'))
+    assert.equal(pending.lines.length, 1)
+    assert.deepEqual(pending.feishuSent, pending.lines, '飞书兜底已送达，记下来')
+    await runAsHost({ events: [], stateDir, dispatchMode: 'error', keepStdinOpen: true, extraEnv })
+    const r3 = await runAsHost({ events: [], stateDir, dispatchMode: 'ok', extraEnv })
+    assert.equal(pauseSends(calls), 1, '三轮下来飞书只发了一次')
+    assert.equal(r3.summary.group, undefined)
+    assert.ok(!r3.message.includes('【群播报】'), '已用飞书送达，恢复后不再补发群')
+    assert.match(r3.message, /lead-1/)
+    assert.match(r3.message, /上一轮已发给用户：xindong\/cindy-mivo-plugin 车道暂停超时/)
+    assert.equal(existsSync(join(stateDir, 'pending-dispatch.json')), false)
+  })
+  // 没配群：第一轮照常发飞书、叫醒失败，第二轮恢复时不再发第二条
+  await withFeishuServer(async ({ api, calls }) => {
+    const stateDir = makeTempDir()
+    const extraEnv = { PRAISE_MERGE_CONFIG: writeConfig({}), PRAISE_MERGE_FEISHU_API: api }
+    await runAsHost({ events: [PAUSE_LEAD], stateDir, dispatchMode: 'error', keepStdinOpen: true, extraEnv })
+    const r2 = await runAsHost({ events: [], stateDir, dispatchMode: 'ok', extraEnv })
+    assert.equal(pauseSends(calls), 1)
+    assert.equal(r2.summary.feishu, undefined)
+    assert.match(r2.message, /lead-1/)
+  })
+})
+
+test('脚本入口：两个仓的 main 同轮变红、叫醒失败，飞书兜底一成一败时只放下成功的那条，失败的留到下一轮', async () => {
+  const OTHER = 'xindong/mivo-canvas-plugin'
+  const RED_OTHER = { ...MAIN_RED, repo: OTHER, head: 'b'.repeat(40) }
+  await withFeishuServer(async ({ api }) => {
+    const stateDir = makeTempDir()
+    await runAsHost({
+      events: [MAIN_RED, RED_OTHER],
+      stateDir,
+      dispatchMode: 'error',
+      keepStdinOpen: true,
+      extraEnv: { PRAISE_MERGE_CONFIG: writeConfig({ cindy_group: GROUP_CFG }), PRAISE_MERGE_FEISHU_API: api },
+    })
+    const pending = JSON.parse(readFileSync(join(stateDir, 'pending-dispatch.json'), 'utf8'))
+    assert.deepEqual(pending.lines.map((l) => JSON.parse(l).repo), [OTHER])
+    assert.deepEqual(pending.feishuSent, [])
+  }, { failWhen: (text) => text.includes(OTHER) })
 })
 
 test('文档：伙伴说明书和 README 写明群播报的发法、失败处理，事件表三行都指向它', () => {
