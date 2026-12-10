@@ -68,8 +68,10 @@ export default {
         laneState.pausedSince = new Date(now).toISOString()
         delete laneState.pauseReminded
       }
+      if (red.length) laneState.pauseAlerted = true
       if (!laneState.pauseReminded && now - Date.parse(laneState.pausedSince) > PAUSE_REMIND_MS) {
         laneState.pauseReminded = true
+        laneState.pauseAlerted = true
         const prs = [...new Set(pending.map((it) => it.number))].sort((a, b) => a - b)
         const notifySessions = lookupNotifySessions({ stateDir, repo, pending })
         events.push({
@@ -91,12 +93,15 @@ export default {
     if (ciHold) return pause(`main_ci_not_success: ${mainSha.slice(0, 8)} ${ciHold}`, await mainRed(mainSha, ci))
     const notGreen = toNotGreenText(verdict)
     if (notGreen) return pause(`main_checks_not_green: ${mainSha.slice(0, 8)} ${notGreen}`, await mainRed(mainSha, ci))
+    // 只有这次暂停期间发过群告警（main_ci_red 或 lane_pause_reminder）才标 alerted，避免正常合入跑绿 CI 刷屏
+    const alerted = Boolean(laneState.pauseAlerted || laneState.pauseReminded || laneState.mainRedSha)
     toMainRedEvents({ repo, laneState, sha: mainSha, ci })
-    // reason / since 是这次暂停的原因和开始时间：巡检脚本据此决定要不要发群播报、并生成每次恢复各不相同的幂等键
-    const events = laneState.paused ? [{ type: 'lane_resumed', repo, reason: laneState.paused, ...(laneState.pausedSince ? { since: laneState.pausedSince } : {}) }] : []
+    // reason / since / alerted 是这次暂停的原因、开始时间和是否发过告警：巡检脚本据此决定要不要发群播报、并生成每次恢复各不相同的幂等键
+    const events = laneState.paused ? [{ type: 'lane_resumed', repo, reason: laneState.paused, ...(laneState.pausedSince ? { since: laneState.pausedSince } : {}), ...(alerted ? { alerted: true } : {}) }] : []
     delete laneState.paused
     delete laneState.pausedSince
     delete laneState.pauseReminded
+    delete laneState.pauseAlerted
     laneState.checkedMainSha = mainSha
     return { events: [...watched, ...events] }
   },

@@ -54,7 +54,7 @@ export async function main(argv, { env = process.env, fetchImpl = fetch, stdout 
   const configFlag = args.indexOf('--config')
   const configDir = configFlag >= 0 ? args.splice(configFlag, 2)[1] : env.PRAISE_MERGE_CONFIG || join(root, 'config')
   const [repo, pr] = args
-  const { app } = readConfig(configDir)
+  const { app } = readConfig(configDir, { strictGroup: false })
   const result = await closeLinkedIssues({ repo, pr: Number(pr), clientFor: createClientFactory(app, { fetchImpl }) })
   stdout.write(`${JSON.stringify(result)}\n`)
   return result.failed.length ? 1 : 0

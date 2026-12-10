@@ -5,14 +5,15 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
 import { createInterface } from 'node:readline'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { toAppConfig, toCindyGroupConfig } from '../src/policy.mjs'
 import { toCiRedText, toPauseReminderText } from '../src/feishu.mjs'
 import { isMainResume, toGroupBroadcast, toIdempotencyKey } from '../src/group-notice.mjs'
 import { toPartnerMessage } from '../scripts/cindy-tick.mjs'
-import { makeTempDir } from './helpers/fake-github.mjs'
+import { runDoctor } from '../scripts/doctor.mjs'
+import { makePrivateKey, makeTempDir } from './helpers/fake-github.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const MIVO = 'xindong/cindy-mivo-plugin'
@@ -23,7 +24,7 @@ const GROUP_CFG = { group_id: GROUP, name: 'Mivo插件开发', mentions: { Alice
 const MAIN_RED = { type: 'main_ci_red', repo: MIVO, pr: null, branch: 'main', reason: 'main aaaaaaaa CI=failure', head: 'a'.repeat(40), cause: { sha: 'a'.repeat(40), pr: 77, author: 'alice', certain: true } }
 const INT_RED = { type: 'integration_ci_red', repo: MIVO, pr: null, branch: 'integration/x', reason: 'integration/x 99999999 smoke=failure（在用的 PR：#1）', head: '9'.repeat(40), owners: ['bob'], cause: { sha: '9'.repeat(40), pr: 5, author: 'bob', certain: true } }
 const PAUSE = { type: 'lane_pause_reminder', repo: MIVO, reason: 'main_checks_not_green: aaaaaaaa CI=failure', since: '2026-12-10T01:02:03.000Z', prs: [7, 9] }
-const RESUMED = { type: 'lane_resumed', repo: MIVO, reason: 'main_checks_not_green: aaaaaaaa CI=failure', since: '2026-12-10T01:02:03.000Z' }
+const RESUMED = { type: 'lane_resumed', repo: MIVO, reason: 'main_checks_not_green: aaaaaaaa CI=failure', since: '2026-12-10T01:02:03.000Z', alerted: true }
 const cfg = toCindyGroupConfig(GROUP_CFG)
 
 // 配置校验
@@ -91,9 +92,10 @@ test('幂等键：不允许的字符换成 .，超长截到 160', () => {
   assert.match(long, KEY_RE)
 })
 
-test('恢复只在之前因 main 检查没全绿而暂停时才发群', () => {
+test('恢复只在之前因 main 检查没全绿暂停、且这次暂停期间发过告警时才发群', () => {
   assert.equal(isMainResume(RESUMED), true)
   assert.equal(isMainResume({ ...RESUMED, reason: 'main_ci_not_success: aaaaaaaa x' }), true)
+  assert.equal(isMainResume({ ...RESUMED, alerted: undefined }), false, '正常合入未发过红灯或超时告警不发')
   assert.equal(isMainResume({ ...RESUMED, reason: 'something_else' }), false)
   assert.equal(isMainResume({ type: 'lane_resumed', repo: MIVO }), false, '没有原因（旧事件）不发')
 })
@@ -143,36 +145,48 @@ async function withFeishuServer(fn) {
 }
 
 const FEISHU = { app_id: 'cli_x', keychain_service: 's', keychain_account: 'a', to_email: 'someone@example.invalid' }
-function writeConfig(extra) {
+function writeConfig(extra, { keyPath = '/k', feishu = FEISHU } = {}) {
   const dir = makeTempDir()
   mkdirSync(dir, { recursive: true })
-  writeFileSync(join(dir, 'app.json'), JSON.stringify({ app_id: 1, key_path: '/k', installations: { xindong: 2 }, shadow: false, feishu: FEISHU, ...extra }))
+  writeFileSync(join(dir, 'app.json'), JSON.stringify({ app_id: 1, key_path: keyPath, installations: { xindong: 2 }, shadow: false, ...(feishu !== undefined ? { feishu } : {}), ...extra }))
+  writeFileSync(join(dir, 'policy.json'), JSON.stringify({ repos: { [MIVO]: { lane: 'mivo', merge_method: 'squash', required_checks: ['review-pr'] } } }))
   return dir
 }
 const secretCmd = JSON.stringify([process.execPath, '-e', 'process.stdout.write("s3cret")'])
 const sendsOf = (calls) => calls.filter((c) => c.path === '/im/v1/messages').map((c) => JSON.parse(c.body.content).text)
 
-async function runAsHost({ events, extraEnv }) {
+async function runAsHost({ events = null, stateDir = makeTempDir(), dispatchMode = 'ok', keepStdinOpen = false, extraEnv = {} }) {
   const child = spawn(process.execPath, [join(root, 'scripts', 'cindy-tick.mjs')], {
     env: {
-      ...process.env, CINDY_SCRIPT_PROTOCOL: '1', PRAISE_MERGE_STATE: makeTempDir(), PRAISE_MERGE_PARTNER_SESSION: 'dev::partner',
-      PRAISE_MERGE_TICK_CMD: JSON.stringify([process.execPath, '-e', `process.stdout.write(${JSON.stringify(JSON.stringify({ shadow: false, events }))})`]),
+      ...process.env, CINDY_SCRIPT_PROTOCOL: '1', PRAISE_MERGE_STATE: stateDir, PRAISE_MERGE_PARTNER_SESSION: 'dev::partner',
+      ...(events !== null ? { PRAISE_MERGE_TICK_CMD: JSON.stringify([process.execPath, '-e', `process.stdout.write(${JSON.stringify(JSON.stringify({ shadow: false, events }))})`]) } : {}),
       PRAISE_MERGE_FEISHU_SECRET_CMD: secretCmd,
       ...extraEnv,
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   })
+  let stderr = ''
+  child.stderr.on('data', (d) => { stderr += d })
   const frames = []
   child.stdin.write(`${JSON.stringify({ protocol: 'cindy-script/1', type: 'start', context: {} })}\n`)
   for await (const line of createInterface({ input: child.stdout })) {
     const frame = JSON.parse(line)
     frames.push(frame)
-    if (frame.type === 'call') child.stdin.write(`${JSON.stringify({ protocol: 'cindy-script/1', type: 'call_result', id: frame.id, ok: true, result: { target_session_id: frame.params.target_session_id } })}\n`)
-    if (frame.type === 'complete') child.stdin.end()
+    if (frame.type === 'call') {
+      if (dispatchMode === 'ok') {
+        child.stdin.write(`${JSON.stringify({ protocol: 'cindy-script/1', type: 'call_result', id: frame.id, ok: true, result: { target_session_id: frame.params.target_session_id } })}\n`)
+      } else if (dispatchMode === 'error') {
+        child.stdin.write(`${JSON.stringify({ protocol: 'cindy-script/1', type: 'call_result', id: frame.id, ok: false, error: { code: 'TIMEOUT', message: 'dispatch timed out' } })}\n`)
+      } else if (dispatchMode === 'close') {
+        child.stdin.end()
+      }
+    }
+    if (frame.type === 'complete' && !keepStdinOpen) child.stdin.end()
   }
-  await new Promise((resolve) => child.on('close', resolve))
+  const code = await new Promise((resolve) => child.on('close', resolve))
   const call = frames.find((f) => f.type === 'call')
-  return { message: call?.params.message ?? null, summary: JSON.parse(frames.find((f) => f.type === 'complete').resultText) }
+  const complete = frames.find((f) => f.type === 'complete')
+  return { code, stderr, stateDir, message: call?.params.message ?? null, summary: complete ? JSON.parse(complete.resultText) : null }
 }
 
 test('脚本入口：配了群时 main 变红、暂停超时、恢复都只进群播报，不调飞书；集成分支变红照旧走飞书', async () => {
@@ -247,6 +261,132 @@ test('脚本入口：这一轮没有要发群的事件时不读群配置，消�
   })
   assert.equal(summary.group, undefined)
   assert.ok(!message.includes('群播报'))
+})
+
+test('脚本入口：真实 bin/praise-merge tick 在 cindy_group 写错时不崩溃，main 变红仍退回飞书（doctor 仍报配置错）；feishu 写坏不影响合法群播报', async () => {
+  const keyPath = join(makeTempDir(), 'key.pem')
+  writeFileSync(keyPath, makePrivateKey(), { mode: 0o600 })
+  const badGroupDir = writeConfig({ cindy_group: { group_id: 'oops' } }, { keyPath })
+  const docResults = await runDoctor({ configDir: badGroupDir })
+  assert.equal(docResults[0].ok, false)
+  assert.match(docResults[0].detail, /cindy_group\.group_id/)
+
+  const ghCalls = []
+  const ghServer = createServer((req, res) => {
+    const pathname = req.url.split('?')[0]
+    ghCalls.push(pathname)
+    const reply = (status, body) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body))
+    if (pathname === '/app/installations/2/access_tokens') return reply(201, { token: 'gh-tok', expires_at: new Date(Date.now() + 3600_000).toISOString() })
+    if (pathname === `/repos/${MIVO}/pulls`) return reply(200, [])
+    if (pathname === `/repos/${MIVO}/rules/branches/main`) return reply(200, [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'review-pr', integration_id: null }] } }])
+    if (pathname === `/repos/${MIVO}/branches/main`) return reply(200, { commit: { sha: 'a'.repeat(40) } })
+    if (pathname === `/repos/${MIVO}/actions/workflows/ci.yml/runs`) return reply(200, { workflow_runs: [{ id: 1, status: 'completed', conclusion: 'failure' }] })
+    if (pathname === `/repos/${MIVO}/actions/runs`) return reply(200, { total_count: 1, workflow_runs: [{ id: 1, check_suite_id: 1, event: 'push' }] })
+    if (pathname.endsWith('/check-runs')) return reply(200, { total_count: 1, check_runs: [{ id: 10, name: 'test', status: 'completed', conclusion: 'failure', app: { id: 15368, slug: 'github-actions' }, check_suite: { id: 1 } }] })
+    if (pathname.endsWith('/status')) return reply(200, { state: 'pending', statuses: [] })
+    if (pathname.endsWith('/commits/' + 'a'.repeat(40))) return reply(200, { sha: 'a'.repeat(40), parents: [] })
+    if (pathname.endsWith('/pulls')) return reply(200, [{ number: 77, merge_commit_sha: 'a'.repeat(40), user: { login: 'alice' } }])
+    return reply(404, {})
+  })
+  await new Promise((resolve) => ghServer.listen(0, '127.0.0.1', resolve))
+  const preload = join(makeTempDir(), 'gh-preload.mjs')
+  const ghBase = `http://127.0.0.1:${ghServer.address().port}`
+  writeFileSync(preload, `const f=globalThis.fetch;globalThis.fetch=(u,i)=>f(String(u).startsWith('https://api.github.com')?${JSON.stringify(ghBase)}+String(u).slice(22):u,i)\n`)
+  try {
+    await withFeishuServer(async ({ api, calls }) => {
+      const stateDir = makeTempDir()
+      writeFileSync(join(stateDir, 'lanes.json'), JSON.stringify({ [MIVO]: { checkedMainSha: '0'.repeat(40) } }))
+      const { code, message, summary } = await runAsHost({
+        stateDir,
+        extraEnv: {
+          PRAISE_MERGE_CONFIG: badGroupDir,
+          PRAISE_MERGE_FEISHU_API: api,
+          NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
+        },
+      })
+      assert.equal(code, 0)
+      assert.equal(summary.ok, true)
+      assert.ok(ghCalls.some((p) => p.endsWith('/branches/main')), '确实跑了真实 bin/praise-merge tick')
+      assert.ok(sendsOf(calls).some((t) => t.includes('Mivo CI 变红：main')), '真实入口下 main 变红照常退回飞书')
+      assert.match(message, /Cindy 群播报没配好（app\.json\.cindy_group\.group_id 应为 UUID/)
+    })
+  } finally {
+    ghServer.close()
+  }
+
+  await withFeishuServer(async ({ api, calls }) => {
+    const badFeishuDir = writeConfig({ cindy_group: GROUP_CFG }, { feishu: { app_id: '' } })
+    const { code, message, summary } = await runAsHost({
+      events: [MAIN_RED, PAUSE, RESUMED, INT_RED],
+      extraEnv: { PRAISE_MERGE_CONFIG: badFeishuDir, PRAISE_MERGE_FEISHU_API: api },
+    })
+    assert.equal(code, 0)
+    assert.equal(calls.length, 0)
+    assert.equal(summary.group, 3)
+    assert.ok(!message.includes('Cindy 群播报没配好'), 'feishu 写坏不连累合法 cindy_group')
+    assert.match(message, /integration\/x CI 变红，原因码 config-unreadable/)
+  })
+})
+
+test('脚本入口：sessions.dispatch 失败时 main_ci_red 与暂停超时立即退回飞书，未发事件保留到下一轮重派，心跳记错，stdin 不挂死', async () => {
+  await withFeishuServer(async ({ api, calls }) => {
+    const stateDir = makeTempDir()
+    const cfgDir = writeConfig({ cindy_group: GROUP_CFG })
+    const r1 = await runAsHost({
+      events: [MAIN_RED, PAUSE, RESUMED, INT_RED],
+      stateDir,
+      dispatchMode: 'error',
+      keepStdinOpen: true,
+      extraEnv: { PRAISE_MERGE_CONFIG: cfgDir, PRAISE_MERGE_FEISHU_API: api },
+    })
+    assert.equal(r1.code, 1)
+    assert.equal(r1.summary, null)
+    const texts = sendsOf(calls)
+    assert.ok(texts.some((t) => t.includes('Mivo CI 变红：main') && t.includes('Cindy 群播报派发失败，改走飞书兜底')))
+    assert.ok(texts.some((t) => t.includes('合并车道暂停超时') && t.includes('Cindy 群播报派发失败，改走飞书兜底')))
+    assert.ok(texts.some((t) => t.includes('Mivo CI 变红：integration/x')))
+    const hb1 = JSON.parse(readFileSync(join(stateDir, 'heartbeat.json'), 'utf8'))
+    assert.equal(hb1.lastResult, 'error')
+    assert.equal(hb1.consecutiveFailures, 1)
+    const pending1 = JSON.parse(readFileSync(join(stateDir, 'pending-dispatch.json'), 'utf8'))
+    assert.deepEqual(pending1.map((l) => JSON.parse(l).type), ['lane_resumed'])
+
+    // 下一轮 tick 无新事件，sessions.dispatch 恢复后重派之前未送达的 lane_resumed 并清掉 pending 文件
+    const r2 = await runAsHost({
+      events: [],
+      stateDir,
+      dispatchMode: 'ok',
+      extraEnv: { PRAISE_MERGE_CONFIG: cfgDir, PRAISE_MERGE_FEISHU_API: api },
+    })
+    assert.equal(r2.code, 0)
+    assert.equal(r2.summary.group, 1)
+    assert.equal(r2.summary.dispatched, true)
+    assert.match(r2.message, /Mivo main 已转全绿，合并通道恢复/)
+    assert.equal(existsSync(join(stateDir, 'pending-dispatch.json')), false)
+  })
+
+  // 宿主关闭管道且无飞书配置时，main_ci_red 同样保留在 pending-dispatch.json 等下一轮重派，连续失败计数递增
+  const stateDir = makeTempDir()
+  const noFeishuCfg = writeConfig({ cindy_group: GROUP_CFG }, { feishu: undefined })
+  const closed = await runAsHost({
+    events: [MAIN_RED],
+    stateDir,
+    dispatchMode: 'close',
+    extraEnv: { PRAISE_MERGE_CONFIG: noFeishuCfg },
+  })
+  assert.equal(closed.code, 1)
+  assert.equal(JSON.parse(readFileSync(join(stateDir, 'heartbeat.json'), 'utf8')).consecutiveFailures, 1)
+  assert.deepEqual(JSON.parse(readFileSync(join(stateDir, 'pending-dispatch.json'), 'utf8')).map((l) => JSON.parse(l).type), ['main_ci_red'])
+  const recovered = await runAsHost({
+    events: [],
+    stateDir,
+    dispatchMode: 'ok',
+    extraEnv: { PRAISE_MERGE_CONFIG: noFeishuCfg },
+  })
+  assert.equal(recovered.code, 0)
+  assert.equal(recovered.summary.group, 1)
+  assert.match(recovered.message, /Mivo CI 变红：main/)
+  assert.equal(existsSync(join(stateDir, 'pending-dispatch.json')), false)
 })
 
 test('文档：伙伴说明书和 README 写明群播报的发法、失败处理，事件表三行都指向它', () => {

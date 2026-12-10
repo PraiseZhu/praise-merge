@@ -13,8 +13,9 @@ const GROUP_FOOTER = '（合并伙伴自动通报）'
 const PAUSE_GROUP_FOOTER = '（同一原因暂停超过 30 分钟仅提醒一次；合并伙伴自动通报）'
 const KEY_MAX = 160
 
-// 恢复要发群的条件：之前的暂停原因是 main 的检查没全绿（main_ci_not_success / main_checks_not_green，见 src/lanes/mivo.mjs 的 pause）
-export const isMainResume = (ev) => ev?.type === RESUMED_TYPE && /^main_(ci_not_success|checks_not_green):/.test(String(ev.reason ?? ''))
+// 恢复要发群的条件：之前的暂停原因是 main 的检查没全绿（main_ci_not_success / main_checks_not_green），
+// 且这次暂停期间发过群告警（main_ci_red 或 lane_pause_reminder，见 src/lanes/mivo.mjs 的 alerted），避免正常合入跑绿 CI 刷屏
+export const isMainResume = (ev) => ev?.type === RESUMED_TYPE && ev?.alerted === true && /^main_(ci_not_success|checks_not_green):/.test(String(ev.reason ?? ''))
 
 // 要发群的事件（配了 cindy_group 时）
 export const isGroupEvent = (ev) => ev?.type === MAIN_RED_TYPE || ev?.type === PAUSE_REMINDER_TYPE || isMainResume(ev)

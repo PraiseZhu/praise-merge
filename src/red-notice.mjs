@@ -74,12 +74,12 @@ export const toRoundFailure = (red, code) => red.map((ev) => ({ branch: ev.branc
  * 返回逐条结果 { branch, to, status, code?, fallback?, culpritUnknown?, missed? }：to 是 GitHub 账号；
  * 发给兜底收件人、且他不是通知对象时 to 为 null、fallback 为 true；missed 是这条消息替谁转的，culpritUnknown 表示没查到是谁弄红的。
  */
-export async function sendRedNotices({ red, plans, sender, fallbackEmail }) {
+export async function sendRedNotices({ red, plans, sender, fallbackEmail, footer }) {
   const results = []
   const fallbackKey = fallbackEmail.toLowerCase()
   for (const [i, ev] of red.entries()) {
     const { direct, missed, culpritUnknown } = plans[i]
-    const body = toCiRedText(ev)
+    const body = toCiRedText(ev, footer ? { footer } : undefined)
     const stillMissed = [...missed]
     let fallbackLogin = null
     for (const { login, email } of direct) {

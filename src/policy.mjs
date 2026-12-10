@@ -127,7 +127,16 @@ function toAutoIntake(name, entry, mivoIntegration) {
   return { authors: [...raw.authors], label: raw.label, bases: [...bases], labelActors: [...actors], orderLineAuthors: [...orderLineAuthors] }
 }
 
-export function toAppConfig(raw) {
+function toOptionalCindyGroup(raw, strictGroup) {
+  if (strictGroup) return toCindyGroupConfig(raw)
+  try {
+    return toCindyGroupConfig(raw)
+  } catch {
+    return null
+  }
+}
+
+export function toAppConfig(raw, { strictGroup = true } = {}) {
   if (!raw || typeof raw !== 'object') throw new Error('app.json 不是对象')
   if (!Number.isInteger(raw.app_id)) throw new Error('app.json.app_id 应为整数')
   if (typeof raw.key_path !== 'string' || !raw.key_path) throw new Error('app.json.key_path 缺失')
@@ -138,7 +147,7 @@ export function toAppConfig(raw) {
     installations[owner.toLowerCase()] = id
   }
   // 影子模式默认开：只有显式写 false 才真的写 GitHub
-  return { appId: raw.app_id, keyPath: raw.key_path, installations, shadow: raw.shadow !== false, feishu: toFeishuConfig(raw.feishu), cindyGroup: toCindyGroupConfig(raw.cindy_group) }
+  return { appId: raw.app_id, keyPath: raw.key_path, installations, shadow: raw.shadow !== false, feishu: toFeishuConfig(raw.feishu), cindyGroup: toOptionalCindyGroup(raw.cindy_group, strictGroup) }
 }
 
 // app.json 可选的 feishu 段（#48）：CI 变红时用飞书「Mivo」机器人发私聊。不写就是 null（不发飞书）；
@@ -187,7 +196,7 @@ export function selectRepoPolicy(policy, repo) {
   return policy.repos[key] ?? policy.defaults?.[key.split('/')[0]] ?? null
 }
 
-export function readConfig(configDir) {
+export function readConfig(configDir, opts) {
   const read = (file) => JSON.parse(readFileSync(join(configDir, file), 'utf8'))
-  return { app: toAppConfig(read('app.json')), policy: toPolicy(read('policy.json')) }
+  return { app: toAppConfig(read('app.json'), opts), policy: toPolicy(read('policy.json')) }
 }

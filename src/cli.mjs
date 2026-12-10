@@ -60,7 +60,8 @@ export async function main(argv, { env = process.env, fetchImpl = fetch, now = D
     return 0
   }
 
-  const { app, policy } = readConfig(configDir)
+  // 群播报配置写错不能拖垮主引擎：由 cindy-tick.mjs 单独读取并在出错时退回飞书（doctor 仍按严格模式检查）
+  const { app, policy } = readConfig(configDir, { strictGroup: false })
   const clientFor = createClientFactory(app, { fetchImpl, now })
 
   if (command === 'enqueue') {
