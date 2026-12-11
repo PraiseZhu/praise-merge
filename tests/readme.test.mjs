@@ -113,13 +113,13 @@ test('#36 SC6 README 与机制总览写明只看 push 触发的检查、哪些�
   for (const phrase of [
     '**只看 push 触发的检查**（#36）', '只有 `push` 算', '事件是 `dynamic`，只算名字是「Push on <分支>」', '定时的「Scheduled」不算',
     '`workflow_dispatch`（如审查机审别的 PR 跑的 `review-pr`）、`schedule`、`issue_comment`、`workflow_run`（如 PR gate rerun）、`issues` 触发的检查',
-    '跟 main 本身无关，不算', '78 个工作流运行只有 3 个是 push', '别的 App（不是 GitHub Actions）写的检查照旧都算', '找不到所属 workflow run 的 Actions 检查不知道来源，按不绿',
+    '跟 main 本身无关，不算', '78 个工作流运行只有 3 个是 push', '别的 App（不是 GitHub Actions）写的检查照旧都算', '先按检查自带的运行编号直接查那次运行', '仍查不到才不知道来源、按不绿（#74）',
     '检查先按来源筛', '定时重跑的同名 CodeQL 也盖不掉 push 那次的结果', 'check run 和 workflow run 都读完全部分页',
   ]) assert.ok(mivo.includes(phrase), phrase)
   const doc = readFileSync(join(root, 'docs/how-it-works.md'), 'utf8')
   for (const phrase of [
     'main 被 push 时跑出来的检查全绿才合', 'main 当前提交上 push 触发的检查都绿？', '只看 main 当前提交被 push 时跑出来的检查',
-    '别的 PR 的审查（审查机在 main 上跑的 `review-pr`）、定时任务（如定时 CodeQL）、评论或其他工作流触发的检查', '跟 main 本身无关，不算',
+    '别的 PR 的审查（审查机在 main 上跑的 `review-pr`）、定时任务（如定时 CodeQL）、评论或其他工作流触发的检查', '跟 main 本身无关，不算', '先按检查自带的运行编号直接查那次运行，仍查不到来源才按不绿暂停（#74）',
     '读 main 的检查失败，按不绿暂停', '已在队列的其余 PR 照常处理', '定时 CodeQL 等非 push 触发的检查红了不挡合并',
   ]) assert.ok(doc.includes(phrase), `docs/how-it-works.md 缺少：${phrase}`)
   assert.ok(!doc.includes('读 GitHub 失败时不接单、不合并'), '删掉「读 GitHub 失败时不接单、不合并」的过宽说法')

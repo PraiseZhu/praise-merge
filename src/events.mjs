@@ -6,6 +6,7 @@
 // lane_pause_reminder（#64）：同一车道同一原因暂停超过 30 分钟发一次，巡检脚本复用飞书「Mivo」机器人发给用户（配了 app.json 的 cindy_group 后改发 Cindy 群，见 src/group-notice.mjs），伙伴再通知带 notify_session 的 lead
 // lane_resumed：带这次暂停的 reason、since（暂停开始时间）和 alerted（这次暂停期间是否发过红灯或暂停超时告警）；之前因 main 检查没全绿暂停且发过告警的，配了 cindy_group 后发群一句
 // merge_retryable（#70）：必需检查未提供 / 排队 / 进行中这类可恢复拒合，同 head 同原因首次叫醒伙伴、后续只记 merge_retryable_waiting 日志，不落 merge_blocked
+// check_suite_resolved（#74）：按提交查到的列表里找不到所属 workflow run 时按运行编号直接查成功，只进日志，不叫醒（不加进 WAKE_TYPES）
 export const WAKE_TYPES = new Set([
   'auto_intake', 'auto_intake_failed', 'auto_intake_recovered', 'merged', 'enqueued', 'dequeued', 'expired', 'rejected', 'closed', 'blocked_by_dependency',
   'merge_refused', 'merge_retryable', 'merge_blocked', 'mivo_author_permission_unknown', 'merge_order_invalid', 'merge_order_blocked', 'lane_frozen', 'lane_paused', 'lane_pause_reminder', 'lane_resumed', 'health_alert', 'request_rejected',
