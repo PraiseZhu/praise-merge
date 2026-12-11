@@ -31,6 +31,17 @@ const GREEN_CONCLUSIONS = new Set(['success', 'skipped', 'neutral'])
 const MAX_LISTED_CHECKS = 10
 const MAX_DIRECT_RUN_LOOKUPS = 10
 const ACTIONS_APP_SLUG = 'github-actions'
+// 单轮直接查运行缓存：挂在 laneState 实例上但不落盘，避免同轮内 watchIntegrationBranches / toIntegrationTarget / 多 PR 重复查同一 suite
+const roundLookups = new WeakMap()
+const createRoundLookupCache = () => ({ suites: new Map(), loggedSuites: new Set(), mainLookups: 0, otherLookups: 0 })
+function getRoundLookupCache(laneState) {
+  let cache = roundLookups.get(laneState)
+  if (!cache) {
+    cache = createRoundLookupCache()
+    roundLookups.set(laneState, cache)
+  }
+  return cache
+}
 // CodeQL 默认配置的 workflow run 的 event 是 dynamic，push 和定时只能看名字分：push 触发的叫「Push on <分支>」，
 // Code Quality 的带「Code Quality: 」前缀；定时的叫「Scheduled」（2026-11-08 在 Mivo 最近 1000 个 dynamic run 上核实）
 const DYNAMIC_PUSH_NAME = /(?:^|: )Push on /
@@ -47,15 +58,25 @@ export default {
   // 红灯事件带上弄红它的 PR（#53）：main 的在这里补（withRedCause），集成分支的在 watchIntegrationBranches 里补
   async beforeItems({ repo, laneState, client, now = Date.now(), repoPolicy, openPrs, pending = [], stateDir = null }) {
     delete laneState.checkedBaseShas
+    const roundCache = createRoundLookupCache()
+    roundLookups.set(laneState, roundCache)
     // 找弄红它的 PR 这一轮总共的限时：集成分支和 main 共用一个，同一轮红了好几个分支也不会累加过巡检上限
     const causeBudget = AbortSignal.timeout(CAUSE_ROUND_TIMEOUT_MS)
     const workflow = repoPolicy.mivoCiWorkflow
-    const mainRed = (sha, ci) => withRedCause({ client, repo, toCheckVerdict, workflow, budget: causeBudget, events: toMainRedEvents({ repo, laneState, sha, ci }) })
-    const watched = repoPolicy.mivoIntegration === false ? [] : await watchIntegrationBranches({ repo, client, laneState, toCheckVerdict, openPrs, causeBudget })
+    const watchedEvents = []
+    // 非 main 路径（集成分支监视、红灯回溯）共享 10 次直接查额度且不吃掉 main 自己的保底额度；成功解析事件并入本轮日志
+    const checkMain = (args) => toCheckVerdict({ ...args, roundCache, budgetKey: 'main' })
+    const checkOtherAndCollect = async (args) => {
+      const verdict = await toCheckVerdict({ ...args, roundCache, budgetKey: 'other' })
+      watchedEvents.push(...verdict.events)
+      return verdict
+    }
+    const mainRed = (sha, ci) => withRedCause({ client, repo, toCheckVerdict: checkOtherAndCollect, workflow, budget: causeBudget, events: toMainRedEvents({ repo, laneState, sha, ci }) })
+    const watched = repoPolicy.mivoIntegration === false ? [] : await watchIntegrationBranches({ repo, client, laneState, toCheckVerdict: checkOtherAndCollect, openPrs, causeBudget })
     const required = await toRequiredChecksVerdict({ client, repo, repoPolicy, branch: MAIN })
     if (!required.ok) {
       laneState.frozen = { reason: required.reason, at: new Date().toISOString() }
-      return { stopLane: true, events: [...watched, { type: 'lane_frozen', repo, reason: required.reason }] }
+      return { stopLane: true, events: [...watched, ...watchedEvents, { type: 'lane_frozen', repo, reason: required.reason }] }
     }
     const pause = (reason, red = [], extra = []) => {
       const events = []
@@ -86,12 +107,12 @@ export default {
           ...(notifySessions.length ? { notifySessions } : {}),
         })
       }
-      return { stopLane: true, events: [...watched, ...extra, ...events, ...red] }
+      return { stopLane: true, events: [...watched, ...watchedEvents, ...extra, ...events, ...red] }
     }
     const mainSha = (await client.request('GET', `/repos/${repo}/branches/${MAIN}`)).commit.sha
     const latest = await readBranchCiRun({ client, repo, branch: MAIN, sha: mainSha, workflow })
     const ciHold = toCiRunHold(latest)
-    const verdict = ciHold ? null : await toCheckVerdict({ client, repo, sha: mainSha })
+    const verdict = ciHold ? null : await checkMain({ client, repo, sha: mainSha })
     const ci = classifyBranchCi(latest, verdict)
     if (ciHold) return pause(`main_ci_not_success: ${mainSha.slice(0, 8)} ${ciHold}`, await mainRed(mainSha, ci))
     const notGreen = toNotGreenText(verdict)
@@ -106,7 +127,7 @@ export default {
     delete laneState.pauseReminded
     delete laneState.pauseAlerted
     laneState.checkedMainSha = mainSha
-    return { events: [...watched, ...verdict.events, ...events] }
+    return { events: [...watched, ...watchedEvents, ...verdict.events, ...events] }
   },
 
   async process({ item, repoPolicy, laneState, client, facts, shadow }) {
@@ -139,9 +160,10 @@ export default {
     }
 
     // main 用 beforeItems 里 CI 已确认成功的那个提交，不再另读（另读可能是 CI 还没出结论的新提交）
+    const roundCache = getRoundLookupCache(laneState)
     const target = base === MAIN
       ? { policy: repoPolicy, sha: laneState.checkedMainSha }
-      : await toIntegrationTarget({ repo: item.repo, branch: base, repoPolicy, laneState, client })
+      : await toIntegrationTarget({ repo: item.repo, branch: base, repoPolicy, laneState, client, roundCache })
     const targetEvents = target.events ?? []
     if (target.frozen) {
       laneState.frozen = { reason: target.frozen, at: new Date().toISOString() }
@@ -196,7 +218,7 @@ async function writeMivo({ item, gql, head, base, baseSha, mergeQueue, mergeMeth
 // 集成分支：按这个分支自己的生效规则比对必需检查（改松就冻结车道，和 main 一样），分支头未满足全绿规则（和 main 同一条规则）就留在队列。
 // 集成分支不绿只挡合进它的 PR，不暂停整条车道：main 的 PR 照常合。
 // 钉住的分支头按分支分开记在 laneState.checkedBaseShas，一个分支前进不影响别的分支。
-async function toIntegrationTarget({ repo, branch, repoPolicy, laneState, client }) {
+async function toIntegrationTarget({ repo, branch, repoPolicy, laneState, client, roundCache = createRoundLookupCache() }) {
   const requiredChecks = [...repoPolicy.requiredChecks.filter((context) => context !== 'review-pr'), MIVO_INTEGRATION_REVIEW_CHECK]
   const policy = { ...repoPolicy, requiredChecks, mergeMethod: MIVO_INTEGRATION_MERGE_METHOD }
   const rules = await toRequiredChecksVerdict({ client, repo, repoPolicy: policy, branch })
@@ -211,7 +233,7 @@ async function toIntegrationTarget({ repo, branch, repoPolicy, laneState, client
   const latest = await readBranchCiRun({ client, repo, branch, sha })
   const ciHold = toCiRunHold(latest)
   if (ciHold) return { hold: `base_ci_not_success: ${branch} ${sha.slice(0, 8)} ${ciHold}` }
-  const verdict = await toCheckVerdict({ client, repo, sha })
+  const verdict = await toCheckVerdict({ client, repo, sha, roundCache, budgetKey: 'other' })
   const notGreen = toNotGreenText(verdict)
   if (notGreen) return { hold: `base_checks_not_green: ${branch} ${sha.slice(0, 8)} ${notGreen}`, events: verdict.events }
   laneState.checkedBaseShas = { ...laneState.checkedBaseShas, [branch]: sha }
@@ -227,7 +249,7 @@ function extractWorkflowRunId(detailsUrl, repo) {
   } catch {
     return null
   }
-  if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'github.com') return null
+  if (url.origin !== 'https://github.com' || url.username || url.password) return null
   const m = url.pathname.match(/^\/([^/]+\/[^/]+)\/actions\/runs\/([1-9]\d*)(?:\/|$)/)
   if (!m || m[1].toLowerCase() !== repo.toLowerCase()) return null
   return m[2]
@@ -237,7 +259,7 @@ function extractWorkflowRunId(detailsUrl, repo) {
 // 只算 push 触发的检查（#36）：GitHub Actions 的 check run 按所属 check suite 找到 workflow run，event 是 push 才算，
 // dynamic（CodeQL 默认配置）只算名字是「Push on …」的；workflow_dispatch / schedule / issue_comment / workflow_run 等都不算。
 // 别的 App 写的 check run 照旧都算。按提交查到的列表里找不到所属运行时（#74），先从 details_url 取运行编号直接查那次运行，
-// 返回的 check_suite_id 一致才采用（同 suite 只查一次，每轮最多查 10 个，成功记只进日志的 check_suite_resolved）；仍查不到才按来源未知。
+// 返回的 check_suite_id 一致且有有效 event 才采用（同轮内同 suite 只查一次，main 与非 main 路径各自每轮最多查 10 个，成功记只进日志的 check_suite_resolved）；仍查不到才按来源未知。
 // 先按来源筛再取最新：定时重跑的同名 CodeQL 比 push 那次新，先取最新会把 push 那次的结果丢掉。
 // 筛完按（写入的 App，名字）分组取最新一次（id 最大），必须 completed 且结论是 success / skipped / neutral；
 // 同名检查可能来自不同 App，只按名字取会让别的 App 较新的成功盖掉这个 App 的失败。
@@ -245,7 +267,7 @@ function extractWorkflowRunId(detailsUrl, repo) {
 // 读取失败或分页读不全按不绿处理，不拿读到的部分当全部。失败的排在未完成的前面，各自按名字排序，原因不随接口返回顺序变。
 // failed 已结束且不算绿的检查、失败的 commit status；unfinished 还在跑的；unknown 来源未知的、合并状态说不清的；
 // readError 读取失败或读不全；empty 一个算数的 check run 都没有；events 只进日志的事件（如 check_suite_resolved）
-async function toCheckVerdict({ client, repo, sha }) {
+async function toCheckVerdict({ client, repo, sha, roundCache = createRoundLookupCache(), budgetKey = 'other' }) {
   const verdict = { failed: [], unfinished: [], unknown: [], readError: null, empty: false, events: [] }
   let checkRuns
   let workflowRuns
@@ -260,26 +282,36 @@ async function toCheckVerdict({ client, repo, sha }) {
     return { ...verdict, readError: `检查读取失败（${err.message}）` }
   }
   const bySuite = new Map(workflowRuns.items.filter((wr) => wr.check_suite_id != null).map((wr) => [wr.check_suite_id, wr]))
-  let directLookups = 0
+  const lookupCountKey = budgetKey === 'main' ? 'mainLookups' : 'otherLookups'
   for (const run of checkRuns.items) {
     if (run.app?.slug !== ACTIONS_APP_SLUG) continue
     const suiteId = run.check_suite?.id
     if (suiteId == null || bySuite.has(suiteId)) continue
+    if (roundCache.suites.has(suiteId)) {
+      bySuite.set(suiteId, roundCache.suites.get(suiteId))
+      continue
+    }
     const runId = extractWorkflowRunId(run.details_url, repo)
     if (!runId) continue
-    if (directLookups >= MAX_DIRECT_RUN_LOOKUPS) break
-    directLookups += 1
+    if (roundCache[lookupCountKey] >= MAX_DIRECT_RUN_LOOKUPS) continue
+    roundCache[lookupCountKey] += 1
     try {
       const wr = await client.request('GET', `/repos/${repo}/actions/runs/${runId}`)
-      if (wr?.check_suite_id === suiteId) {
+      if (wr?.check_suite_id === suiteId && typeof wr.event === 'string' && wr.event) {
         bySuite.set(suiteId, wr)
-        verdict.events.push({ type: 'check_suite_resolved', repo, sha: sha.slice(0, 8), checkSuiteId: suiteId, runId: wr.id ?? Number(runId), event: wr.event ?? null })
+        roundCache.suites.set(suiteId, wr)
+        if (!roundCache.loggedSuites.has(suiteId)) {
+          roundCache.loggedSuites.add(suiteId)
+          verdict.events.push({ type: 'check_suite_resolved', repo, sha: sha.slice(0, 8), checkSuiteId: suiteId, runId: wr.id ?? Number(runId), event: wr.event })
+        }
       } else {
         bySuite.set(suiteId, null)
+        roundCache.suites.set(suiteId, null)
       }
     } catch (err) {
       if (err instanceof GitHubError && err.status === 404) {
         bySuite.set(suiteId, null)
+        roundCache.suites.set(suiteId, null)
       } else {
         return { ...verdict, readError: `检查读取失败（${err.message}）` }
       }

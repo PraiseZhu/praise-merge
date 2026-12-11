@@ -281,9 +281,17 @@ test('#74 SC2 列表找不到所属运行，直接查返回 event=push 且检查
   assert.equal(resolved[0].event, 'push')
 })
 
-test('#74 SC3 直接查定位不到（无运行编号、返回 404、check_suite_id 不一致）：均按来源未知暂停', async () => {
-  // 1) details_url 无运行编号（含非 /actions/runs/ 路径、跨仓 URL）
-  for (const badUrl of [undefined, 'https://github.com/xindong/mivo-canvas-plugin/runs/12345', 'https://github.com/other/repo/actions/runs/50001/job/1', 'not-a-url']) {
+test('#74 SC3 直接查定位不到（无运行编号、返回 404、check_suite_id 不一致、缺少 event）：均按来源未知暂停', async () => {
+  // 1) details_url 无运行编号（含非 /actions/runs/ 路径、跨仓 URL、非 https、带端口或 userinfo）
+  for (const badUrl of [
+    undefined,
+    'https://github.com/xindong/mivo-canvas-plugin/runs/12345',
+    'https://github.com/other/repo/actions/runs/50001/job/1',
+    'http://github.com/xindong/mivo-canvas-plugin/actions/runs/50001/job/1',
+    'https://github.com:8443/xindong/mivo-canvas-plugin/actions/runs/50001/job/1',
+    'https://user@github.com/xindong/mivo-canvas-plugin/actions/runs/50001/job/1',
+    'not-a-url',
+  ]) {
     const world = noQueue()
     world.branchChecks[MIVO_MAIN].push({
       id: 2010,
@@ -320,25 +328,82 @@ test('#74 SC3 直接查定位不到（无运行编号、返回 404、check_suite
     assert.ok(!res.events.some((e) => e.type === 'check_suite_resolved'))
   }
 
-  // 3) 直接查返回的 check_suite_id 不一致
+  // 3) 直接查返回的 check_suite_id 不一致（同 suite 多 check run 也只查 1 次负缓存）
   {
     const world = noQueue()
-    world.branchChecks[MIVO_MAIN].push({
-      id: 2012,
-      name: 'mismatch-suite',
-      status: 'completed',
-      conclusion: 'success',
-      app: ACTIONS_APP,
-      check_suite: { id: 6603 },
-      details_url: runUrl(50003, 1),
-    })
+    for (const [id, name, jobId] of [[2012, 'mismatch-suite-1', 1], [2013, 'mismatch-suite-2', 2]]) {
+      world.branchChecks[MIVO_MAIN].push({
+        id,
+        name,
+        status: 'completed',
+        conclusion: 'success',
+        app: ACTIONS_APP,
+        check_suite: { id: 6603 },
+        details_url: runUrl(50003, jobId),
+      })
+    }
     const res = await runWithDirectRuns(world, {
       50003: { id: 50003, check_suite_id: 999999, event: 'schedule', name: 'Mismatched' },
     })
-    assertPaused(res, /^main_checks_not_green: aaaaaaaa mismatch-suite=来源未知（check suite 6603 没有对应的 workflow run）$/)
+    assertPaused(res, /^main_checks_not_green: aaaaaaaa mismatch-suite-1=来源未知（check suite 6603 没有对应的 workflow run）, mismatch-suite-2=来源未知（check suite 6603 没有对应的 workflow run）$/)
     assert.deepEqual(res.directCalls, ['50003'])
     assert.ok(!res.events.some((e) => e.type === 'check_suite_resolved'))
   }
+
+  // 4) 直接查返回缺少 event 字段或空串：fail-closed 按来源未知暂停，同 suite 负缓存去重
+  for (const badEvent of [undefined, '']) {
+    const world = noQueue()
+    for (const [id, name, jobId] of [[2014, 'no-event-1', 1], [2015, 'no-event-2', 2]]) {
+      world.branchChecks[MIVO_MAIN].push({
+        id,
+        name,
+        status: 'in_progress',
+        conclusion: null,
+        app: ACTIONS_APP,
+        check_suite: { id: 6604 },
+        details_url: runUrl(50004, jobId),
+      })
+    }
+    const res = await runWithDirectRuns(world, {
+      50004: { id: 50004, check_suite_id: 6604, ...(badEvent !== undefined ? { event: badEvent } : {}), name: 'Missing Event' },
+    })
+    assertPaused(res, /^main_checks_not_green: aaaaaaaa no-event-1=来源未知（check suite 6604 没有对应的 workflow run）, no-event-2=来源未知（check suite 6604 没有对应的 workflow run）$/)
+    assert.deepEqual(res.directCalls, ['50004'])
+    assert.ok(!res.events.some((e) => e.type === 'check_suite_resolved'))
+  }
+})
+
+test('#74 直接查返回 event=dynamic（CodeQL）：Scheduled 不挡合并，Push on main 按状态判绿/暂停', async () => {
+  const world = noQueue()
+  world.branchChecks[MIVO_MAIN].push({
+    id: 2030,
+    name: 'CodeQL-Scheduled',
+    status: 'completed',
+    conclusion: 'failure',
+    app: ACTIONS_APP,
+    check_suite: { id: 6801 },
+    details_url: runUrl(50201, 1),
+  })
+  const res = await runWithDirectRuns(world, {
+    50201: { id: 50201, check_suite_id: 6801, event: 'dynamic', name: 'Code Quality: Scheduled' },
+  })
+  assertMerged(res)
+  assert.equal(res.events.filter((e) => e.type === 'check_suite_resolved' && e.event === 'dynamic').length, 1)
+
+  const pushWorld = noQueue()
+  pushWorld.branchChecks[MIVO_MAIN].push({
+    id: 2031,
+    name: 'CodeQL-Push',
+    status: 'in_progress',
+    conclusion: null,
+    app: ACTIONS_APP,
+    check_suite: { id: 6802 },
+    details_url: runUrl(50202, 1),
+  })
+  const pushRes = await runWithDirectRuns(pushWorld, {
+    50202: { id: 50202, check_suite_id: 6802, event: 'dynamic', name: 'Code Quality: Push on main' },
+  })
+  assertPaused(pushRes, /^main_checks_not_green: aaaaaaaa CodeQL-Push=in_progress$/)
 })
 
 test('#74 SC4 直接查返回 500 或网络失败：按读取失败判不绿，暂停原因写明哪次读取失败', async () => {
@@ -439,7 +504,7 @@ test('#74 SC5 同一 check suite 多个 check run 只直接查一次（成功和
   }
 })
 
-test('#74 集成分支同一规则：列表找不到时按运行编号直接查，schedule 不挡合入并记 check_suite_resolved', async () => {
+test('#74 集成分支同一规则：列表找不到时按运行编号直接查，整轮只查 1 次、不挡合入并记 1 条 check_suite_resolved', async () => {
   const world = makeIntegrationWorld()
   world.branchChecks[MIVO_INT_SHA].push({
     id: 2301,
@@ -456,7 +521,121 @@ test('#74 集成分支同一规则：列表找不到时按运行编号直接查�
     seedIntegration,
   )
   assert.equal(item(res.env).status, 'merged')
-  assert.ok(res.events.some((e) => e.type === 'check_suite_resolved' && e.checkSuiteId === 91001 && e.runId === 61001 && e.event === 'schedule'))
+  assert.deepEqual(res.directCalls, ['61001'])
+  const resolved = res.events.filter((e) => e.type === 'check_suite_resolved')
+  assert.equal(resolved.length, 1)
+  assert.deepEqual(resolved[0], {
+    type: 'check_suite_resolved',
+    repo: MIVO,
+    sha: MIVO_INT_SHA.slice(0, 8),
+    checkSuiteId: 91001,
+    runId: 61001,
+    event: 'schedule',
+  })
+})
+
+test('#74 单轮去重与上限：同集成分支多 PR 等待只查 1 次；只有监视触发也记日志；非 main 达 10 次上限不饿死 main', async () => {
+  // 1) 同一集成分支有 2 个排队 PR（PR#1 处于 draft 不挡后续，PR#2 命中同集成分支）：watch + 2 个 process 共用单轮缓存，只查 1 次、记 1 条
+  {
+    const world = makeIntegrationWorld()
+    world.prs[1].rest.draft = true
+    world.prs[2].rest.base = { ref: MIVO_INT }
+    world.branchChecks[MIVO_INT_SHA].push({
+      id: 2310,
+      name: 'int-multi-pr',
+      status: 'in_progress',
+      conclusion: null,
+      app: ACTIONS_APP,
+      check_suite: { id: 91002 },
+      details_url: runUrl(61002, 1),
+    })
+    const res = await runWithDirectRuns(
+      world,
+      { 61002: { id: 61002, check_suite_id: 91002, event: 'schedule', name: 'Periodic' } },
+      (env) => {
+        seedMivoItem(env.store, 1, { base: MIVO_INT })
+        seedMivoItem(env.store, 2, { base: MIVO_INT })
+      },
+    )
+    assert.equal(item(res.env, 1).status, 'queued')
+    assert.equal(item(res.env, 2).status, 'merged')
+    assert.deepEqual(res.directCalls, ['61002'])
+    assert.equal(res.events.filter((e) => e.type === 'check_suite_resolved').length, 1)
+  }
+
+  // 2) 仅 watchIntegrationBranches 触发直查（无集成分支 PR 在队列里、且 main 自身暂停）：日志仍保留 check_suite_resolved
+  {
+    const world = makeIntegrationWorld()
+    world.branchChecks[MIVO_MAIN].push({
+      id: 2320,
+      name: 'main-paused',
+      status: 'in_progress',
+      conclusion: null,
+      app: ACTIONS_APP,
+      check_suite: { id: pushWorkflowRun().check_suite_id },
+    })
+    world.branchChecks[MIVO_INT_SHA].push({
+      id: 2321,
+      name: 'watch-only-sched',
+      status: 'in_progress',
+      conclusion: null,
+      app: ACTIONS_APP,
+      check_suite: { id: 91003 },
+      details_url: runUrl(61003, 1),
+    })
+    const res = await runWithDirectRuns(
+      world,
+      { 61003: { id: 61003, check_suite_id: 91003, event: 'schedule', name: 'Periodic' } },
+      (env) => seedMivoItem(env.store, 1, { base: 'main' }),
+    )
+    assertPaused(res, /^main_checks_not_green: aaaaaaaa main-paused=in_progress$/)
+    assert.deepEqual(res.directCalls, ['61003'])
+    const resolved = res.events.filter((e) => e.type === 'check_suite_resolved')
+    assert.equal(resolved.length, 1)
+    assert.equal(resolved[0].runId, 61003)
+  }
+
+  // 3) watchIntegrationBranches 有 11 个对不上的 suite（非 main 耗尽 10 次上限）+ main 有 1 个：main 不被饿死且照常合入
+  {
+    const world = noQueue()
+    world.prs[1].rest.base = { ref: MIVO_INT }
+    const directRuns = {}
+    for (let i = 1; i <= 11; i++) {
+      const suiteId = 92000 + i
+      const runId = 62000 + i
+      world.branchChecks[MIVO_INT_SHA].push({
+        id: 2400 + i,
+        name: `int-job-${i}`,
+        status: 'in_progress',
+        conclusion: null,
+        app: ACTIONS_APP,
+        check_suite: { id: suiteId },
+        details_url: runUrl(runId, i),
+      })
+      directRuns[runId] = { id: runId, check_suite_id: suiteId, event: 'schedule', name: `Int Sched ${i}` }
+    }
+    world.branchChecks[MIVO_MAIN].push({
+      id: 2499,
+      name: 'main-sched',
+      status: 'in_progress',
+      conclusion: null,
+      app: ACTIONS_APP,
+      check_suite: { id: 93001 },
+      details_url: runUrl(63001, 1),
+    })
+    directRuns[63001] = { id: 63001, check_suite_id: 93001, event: 'schedule', name: 'Main Sched' }
+
+    const res = await runWithDirectRuns(
+      world,
+      directRuns,
+      (env) => seedMivoItem(env.store, 2, { base: 'main' }),
+    )
+    assert.equal(item(res.env, 2).status, 'merged')
+    assert.ok(res.directCalls.includes('63001'), 'main 的直查额度不被集成分支耗尽')
+    assert.ok(!res.directCalls.includes('62011'), '非 main 路径最多直查 10 次')
+    assert.equal(res.directCalls.length, 11)
+    assert.equal(res.events.filter((e) => e.type === 'check_suite_resolved').length, 11)
+  }
 })
 
 test('#74 SC6 check_suite_resolved 不在 WAKE_TYPES 里，toEventLines 不输出它', () => {
