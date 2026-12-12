@@ -98,6 +98,13 @@ test('#78 开关打开时要求当前 head 的作者判定记录', async () => {
   const noEvidenceResult = await tick(noEvidence)
   assert.equal(typed(noEvidenceResult.events, 'merge_order_evidence_unavailable').length, 1)
 
+  const readFailureWorld = world({ 1: pr(1, body(`（自检 ${MIVO_HEAD}）`)) })
+  readFailureWorld.commentsStatus = 403
+  const readFailure = await env(readFailureWorld.prs)
+  readFailure.policy = toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: HEAD_RULE } } })
+  const readFailureResult = await tick(readFailure)
+  assert.equal(typed(readFailureResult.events, 'merge_order_evidence_unavailable').length, 1)
+
   const withEvidenceWorld = world({ 1: { ...pr(1, body(`（自检 ${MIVO_HEAD}）`)), comments: [markedEvent('verdict_pass', 1, MIVO_HEAD)] } })
   const withEvidence = await env(withEvidenceWorld.prs)
   withEvidence.policy = toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: HEAD_RULE } } })
