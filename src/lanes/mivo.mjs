@@ -180,7 +180,7 @@ export default {
     else delete item.autoIntakeReadError
     const approval = approvalRequired ? await toMivoApprovalVerdict({ facts, pr, repo: item.repo }) : null
     const allowedBlocked = approval?.admin && !mergeQueue
-    const failures = await toMivoFailures({ item, pr, gql, base, repoPolicy: target.policy, facts, actor, allowedBlocked })
+    const failures = await toMivoFailures({ item, pr, gql, base, repoPolicy: target.policy, facts, actor, allowedBlocked, clientFor })
     if (approval?.reason) failures.push(approval.reason)
     const events = [...targetEvents, ...toPermissionEvents(item, approval, head)]
     if (failures.length) return { reason: failures.join(' | '), events }
@@ -203,7 +203,7 @@ export default {
 async function writeMivo({ item, repoPolicy, gql, head, base, baseSha, mergeQueue, mergeMethod, laneState, facts, client, clientFor, shadow, verifyApproval }) {
   const recheck = () => readPrChangeBeforeWrite({ item, repoPolicy, base, head, client, clientFor, verifyApproval })
   if (mergeQueue) {
-    const changed = item.autoIntakeBypassHead || item.orderLineHeadRequired || verifyApproval ? await recheck() : null
+    const changed = item.autoIntakeBypassHead || (item.orderFromBody && repoPolicy.autoIntake?.orderLineHead) || verifyApproval ? await recheck() : null
     return changed ? { reason: changed } : toEnqueue({ item, gql, head, client, shadow })
   }
   if (!baseSha) return { stopLane: true, reason: 'main_not_checked: 本轮没有确认 main 的 CI，跳过' }
@@ -406,7 +406,7 @@ async function readPrChangeBeforeWrite({ item, repoPolicy, base, head, client, c
     if (actor && !actor.ok) changes.push(actor.reason)
     if (actor?.readFailed) item.autoIntakeReadError = actor.reason
   }
-  if (item.orderLineHeadRequired && repoPolicy.autoIntake?.orderLineHead && changes.length === 0) {
+  if (item.orderFromBody && repoPolicy.autoIntake?.orderLineHead && changes.length === 0) {
     const verdict = await toOrderLineHeadVerdict({ body: pr.body, repo: item.repo, number: item.number, head, author: pr.user?.login, clientFor })
     if (!verdict.ok) changes.push(`${verdict.code}: ${verdict.reason}`)
   }
@@ -550,7 +550,7 @@ function toPermissionEvents(item, approval, head) {
   return notice ? [{ type: 'mivo_author_permission_unknown', repo: item.repo, pr: item.number, head, reason }] : []
 }
 
-async function toMivoFailures({ item, pr, gql, base, repoPolicy, facts, actor, allowedBlocked }) {
+async function toMivoFailures({ item, pr, gql, base, repoPolicy, facts, actor, allowedBlocked, clientFor }) {
   const failures = []
   const authorMismatch = toAuthorMismatch('mivo', pr.user?.login)
   if (authorMismatch) failures.push(`author: ${authorMismatch}`)
@@ -558,6 +558,10 @@ async function toMivoFailures({ item, pr, gql, base, repoPolicy, facts, actor, a
   const labelMissing = toLabelMissing(item, pr)
   if (labelMissing) failures.push(labelMissing)
   if (actor && !actor.ok) failures.push(actor.reason)
+  if (item.orderFromBody && repoPolicy.autoIntake?.orderLineHead) {
+    const verdict = await toOrderLineHeadVerdict({ body: pr.body, repo: item.repo, number: item.number, head: pr.head.sha, author: pr.user?.login, clientFor })
+    if (!verdict.ok) failures.push(`${verdict.code}: ${verdict.reason}`)
+  }
   if (pr.draft) failures.push('not_draft: draft')
   if (pr.base.ref !== base) failures.push(`base: 期望 ${base}，实际 ${pr.base.ref}`)
   const states = await facts.checkStates(pr.head.sha)
