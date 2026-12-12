@@ -41,13 +41,13 @@ export function toTaskIssueRef(body) {
 
 async function readIssueComments(client, repo, number) {
   const comments = []
-  for (let page = 1; page <= 10; page++) {
+  for (let page = 1; page <= 50; page++) {
     const batch = await client.request('GET', `/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`)
     if (!Array.isArray(batch)) throw new Error('任务 issue 评论响应无效')
     comments.push(...batch)
     if (batch.length < 100) return comments
   }
-  throw new Error(`任务 issue 评论超过 1000 条`)
+  throw new Error(`任务 issue 评论超过 5000 条`)
 }
 
 // 开关打开时，正文行里的自检 head 必须有对应任务 issue 判定事件。
@@ -73,7 +73,10 @@ export async function toOrderLineHeadVerdict({ body, repo, number, head, author,
     if (!marked) return false
     try {
       const event = JSON.parse(marked[1])
-      return HEAD_EVENT_TYPES.has(event?.type) && event.pr === number && String(event.head ?? '').toLowerCase() === order.selfCheckHead
+      return HEAD_EVENT_TYPES.has(event?.type)
+        && event.ref === `${task.repo}#${task.number}`
+        && event.pr === number
+        && String(event.head ?? '').toLowerCase() === order.selfCheckHead
     } catch {
       return false
     }

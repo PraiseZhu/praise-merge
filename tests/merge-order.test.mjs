@@ -78,6 +78,11 @@ const markedEvent = (type, prNumber, head) => ({
   user: { login: ME },
   body: `批准执行${type} x\n\n<!-- approve-exec:event v1 ${JSON.stringify({ type, ref: `${MIVO}#1`, pr: prNumber, head })} -->`,
 })
+const markedEventWithRef = (ref, type, prNumber, head) => ({
+  id: 1,
+  user: { login: ME },
+  body: `批准执行${type} x\n\n<!-- approve-exec:event v1 ${JSON.stringify({ type, ref, pr: prNumber, head })} -->`,
+})
 
 test('#78 开关打开时要求当前 head 的作者判定记录', async () => {
   const body = (suffix) => `任务 issue：${MIVO}#1\n合并顺序：无${suffix}`
@@ -104,6 +109,19 @@ test('#78 开关打开时要求当前 head 的作者判定记录', async () => {
   readFailure.policy = toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: HEAD_RULE } } })
   const readFailureResult = await tick(readFailure)
   assert.equal(typed(readFailureResult.events, 'merge_order_evidence_unavailable').length, 1)
+
+  const wrongRefWorld = world({ 1: { ...pr(1, body(`（自检 ${MIVO_HEAD}）`)), comments: [markedEventWithRef('xindong/other#1', 'verdict_pass', 1, MIVO_HEAD)] } })
+  const wrongRef = await env(wrongRefWorld.prs)
+  wrongRef.policy = toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: HEAD_RULE } } })
+  const wrongRefResult = await tick(wrongRef)
+  assert.equal(typed(wrongRefResult.events, 'merge_order_evidence_unavailable').length, 1)
+
+  const manyComments = Array.from({ length: 1000 }, (_, i) => ({ ...markedEvent('verdict_pass', 1, MIVO_HEAD), id: i + 1, body: i === 999 ? markedEvent('verdict_pass', 1, MIVO_HEAD).body : 'unrelated' }))
+  const manyCommentsWorld = world({ 1: { ...pr(1, body(`（自检 ${MIVO_HEAD}）`)), comments: manyComments } })
+  const manyCommentsEnv = await env(manyCommentsWorld.prs)
+  manyCommentsEnv.policy = toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: HEAD_RULE } } })
+  await tick(manyCommentsEnv)
+  assert.equal(item(manyCommentsEnv, 1).status, 'merged')
 
   const withEvidenceWorld = world({ 1: { ...pr(1, body(`（自检 ${MIVO_HEAD}）`)), comments: [markedEvent('verdict_pass', 1, MIVO_HEAD)] } })
   const withEvidence = await env(withEvidenceWorld.prs)
