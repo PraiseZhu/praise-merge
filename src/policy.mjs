@@ -140,7 +140,12 @@ function toAutoIntake(name, entry, mivoIntegration) {
   if (!Array.isArray(orderLineAuthors)) throw new Error(`${name}.auto_intake.order_line_authors 应为数组`)
   const outsider = orderLineAuthors.find((login) => !raw.authors.includes(login))
   if (outsider !== undefined) throw new Error(`${name}.auto_intake.order_line_authors 只能是 authors 里的账号（${raw.authors.join('、')}），实际 ${outsider}`)
-  return { authors: [...raw.authors], label: raw.label, bases: [...bases], labelActors: [...actors], orderLineAuthors: [...orderLineAuthors] }
+  const orderLineHead = raw.order_line_head ?? false
+  if (typeof orderLineHead !== 'boolean') throw new Error(`${name}.auto_intake.order_line_head 应为布尔值`)
+  // 可选：写入判定记录的账号（如 praisebuild[bot]），配合 order_line_head 使用
+  const evidenceAuthors = raw.order_line_evidence_authors ?? []
+  if (!Array.isArray(evidenceAuthors) || evidenceAuthors.some((login) => typeof login !== 'string' || !login.trim())) throw new Error(`${name}.auto_intake.order_line_evidence_authors 应为数组，且每项是非空字符串`)
+  return { authors: [...raw.authors], label: raw.label, bases: [...bases], labelActors: [...actors], orderLineAuthors: [...orderLineAuthors], ...(orderLineHead ? { orderLineHead: true } : {}), ...(evidenceAuthors.length ? { orderLineEvidenceAuthors: [...evidenceAuthors] } : {}) }
 }
 
 // 通知配置（feishu、cindy_group）：strictNotify 为 false 时写坏按没配（null）处理，不抛错。

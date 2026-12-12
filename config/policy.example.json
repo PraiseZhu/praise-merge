@@ -52,7 +52,8 @@
         "label": "mivo-review:merge-ready",
         "base": ["main", "integration/*"],
         "label_actors": ["praisebuild[bot]"],
-        "order_line_authors": ["PraiseZhu"]
+        "order_line_authors": ["PraiseZhu"],
+        "order_line_evidence_authors": ["praisebuild[bot]"]
       }
     }
   }
