@@ -51,7 +51,7 @@ async function readIssueComments(client, repo, number) {
 }
 
 // 开关打开时，正文行里的自检 head 必须有对应任务 issue 判定事件。
-// 只采信 PR 作者写的 verdict_pass / prereview 事件，避免复制的评论成为放行依据。
+// 校验任务 issue 上与当前 PR 和 head 对应的 verdict_pass / prereview 事件。
 export async function toOrderLineHeadVerdict({ body, repo, number, head, author, clientFor }) {
   const order = toMergeOrder(body, repo, number)
   if (!order.ok) return { ok: false, code: 'merge_order_invalid', reason: order.reason }

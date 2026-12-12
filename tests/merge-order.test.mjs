@@ -84,7 +84,7 @@ const markedEventWithRef = (ref, type, prNumber, head) => ({
   body: `批准执行${type} x\n\n<!-- approve-exec:event v1 ${JSON.stringify({ type, ref, pr: prNumber, head })} -->`,
 })
 
-test('#78 开关打开时要求当前 head 的作者判定记录', async () => {
+test('#78 开关打开时要求当前 head 的判定记录', async () => {
   const body = (suffix) => `任务 issue：${MIVO}#1\n合并顺序：无${suffix}`
   const missing = await env({ 1: pr(1, body('')) }, { })
   missing.policy = toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: HEAD_RULE } } })

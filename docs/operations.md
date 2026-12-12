@@ -160,7 +160,7 @@ Mivo（`xindong/mivo-canvas-plugin`）的 PR 只收两种目标分支：`main` �
 用户 2026-11-08 定：本人的 Mivo PR 也自动合，但合并顺序由写 PR 的会话写进正文，伙伴不盲合（PraiseZhu/praise-merge#38）。运行配置的 `auto_intake` 写 `"authors": ["praise-qa[bot]", "PraiseZhu", "huangkexin-commits", "shaoshenze-rgb", "zhanxinyi-lab"]` 和 `"order_line_authors": ["PraiseZhu"]` 后生效。
 
 - **正文写法**：一行 `合并顺序：无`（没有依赖），或 `合并顺序：等 #12、xindong/mivo-canvas-plugin#13 合入后`（这一行里每个 `#号` / `owner/repo#号` 都是依赖）。会话开 PR 和转 Ready 前跑的 `check-pr-body.sh` 会要求这一行。
-  - `auto_intake.order_line_head` 是默认关闭的仓级开关。打开后，正文行使用 `合并顺序：无（自检 <40 位 sha>）` 或 `合并顺序：等 #12 合入后（自检 <40 位 sha>）`，且 PR 首行的任务 issue 上必须有作者写入的同一 PR、同一 head 的 `verdict_pass` 或 `prereview` 记录。缺少版本号、版本号不等于当前 head、判定记录没有或读取失败时拒绝接单，记 `merge_order_head_missing`、`merge_order_head_mismatch`、`merge_order_evidence_unavailable`。接单后写入前会再次复核。关闭开关即可回滚。
+  - `auto_intake.order_line_head` 是默认关闭的仓级开关。打开后，正文行使用 `合并顺序：无（自检 <40 位 sha>）` 或 `合并顺序：等 #12 合入后（自检 <40 位 sha>）`，且 PR 首行的任务 issue 上必须有同一 PR、同一 head 的 `verdict_pass` 或 `prereview` 记录。缺少版本号、版本号不等于当前 head、判定记录没有或读取失败时拒绝接单，记 `merge_order_head_missing`、`merge_order_head_mismatch`、`merge_order_evidence_unavailable`。接单后写入前会再次复核。关闭开关即可回滚。
 - **接单**：条件和 bot PR 一样（open、非 Draft、base main、审查机挂了 `review:merge-ready`），另要求正文的「合并顺序」有效。无效就不接，记一条 `merge_order_invalid` 叫醒伙伴；同一 PR 同一 head 同一原因只报一次。
 - **排队**：每轮处理前重新读正文。依赖都已合入才合；依赖还开着就等（不叫醒）；依赖关闭没合、读不到、正文变无效就不合，记 `merge_order_blocked` 叫醒伙伴，原因不变不重复报。
 - 用户说「合并」接的条目照旧按请求里的 `after` 排队。
