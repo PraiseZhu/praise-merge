@@ -52,7 +52,7 @@ async function readIssueComments(client, repo, number) {
 
 // 开关打开时，正文行里的自检 head 必须有对应任务 issue 判定事件。
 // 校验任务 issue 上与当前 PR 和 head 对应的 verdict_pass / prereview 事件。
-export async function toOrderLineHeadVerdict({ body, repo, number, head, author, clientFor }) {
+export async function toOrderLineHeadVerdict({ body, repo, number, head, author, evidenceAuthors = [], clientFor }) {
   const order = toMergeOrder(body, repo, number)
   if (!order.ok) return { ok: false, code: 'merge_order_invalid', reason: order.reason }
   if (!order.selfCheckHead) return { ok: false, code: 'merge_order_head_missing', reason: '「合并顺序」缺少「自检 <40 位 sha>」' }
@@ -67,8 +67,9 @@ export async function toOrderLineHeadVerdict({ body, repo, number, head, author,
   } catch (err) {
     return { ok: false, code: 'merge_order_evidence_unavailable', reason: `读不到任务 issue 判定记录（${err.message}）` }
   }
+  const writers = new Set([author, ...evidenceAuthors].map((login) => String(login ?? '').toLowerCase()).filter(Boolean))
   const found = comments.some((comment) => {
-    if (String(comment?.user?.login ?? '').toLowerCase() !== String(author ?? '').toLowerCase()) return false
+    if (!writers.has(String(comment?.user?.login ?? '').toLowerCase())) return false
     const marked = String(comment.body ?? '').match(EVENT_MARK_RE)
     if (!marked) return false
     try {

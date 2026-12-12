@@ -407,7 +407,7 @@ async function readPrChangeBeforeWrite({ item, repoPolicy, base, head, client, c
     if (actor?.readFailed) item.autoIntakeReadError = actor.reason
   }
   if (item.orderFromBody && repoPolicy.autoIntake?.orderLineHead && changes.length === 0) {
-    const verdict = await toOrderLineHeadVerdict({ body: pr.body, repo: item.repo, number: item.number, head, author: pr.user?.login, clientFor })
+    const verdict = await toOrderLineHeadVerdict({ body: pr.body, repo: item.repo, number: item.number, head, author: pr.user?.login, evidenceAuthors: repoPolicy.autoIntake.orderLineEvidenceAuthors, clientFor })
     if (!verdict.ok) changes.push(`${verdict.code}: ${verdict.reason}`)
   }
   if (verifyApproval && changes.length === 0) {
@@ -559,7 +559,7 @@ async function toMivoFailures({ item, pr, gql, base, repoPolicy, facts, actor, a
   if (labelMissing) failures.push(labelMissing)
   if (actor && !actor.ok) failures.push(actor.reason)
   if (item.orderFromBody && repoPolicy.autoIntake?.orderLineHead) {
-    const verdict = await toOrderLineHeadVerdict({ body: pr.body, repo: item.repo, number: item.number, head: pr.head.sha, author: pr.user?.login, clientFor })
+    const verdict = await toOrderLineHeadVerdict({ body: pr.body, repo: item.repo, number: item.number, head: pr.head.sha, author: pr.user?.login, evidenceAuthors: repoPolicy.autoIntake.orderLineEvidenceAuthors, clientFor })
     if (!verdict.ok) failures.push(`${verdict.code}: ${verdict.reason}`)
   }
   if (pr.draft) failures.push('not_draft: draft')

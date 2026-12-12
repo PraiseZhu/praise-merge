@@ -13,6 +13,7 @@ const BOT = 'praise-qa[bot]'
 const LABEL = 'review:merge-ready'
 const RULE = { authors: [BOT, ME], label: LABEL, base: 'main', label_actors: ['praisebuild[bot]', ME], order_line_authors: [ME] }
 const HEAD_RULE = { ...RULE, order_line_head: true }
+const EVIDENCE_BOT = 'praisebuild[bot]'
 const id = (n, repo = MIVO) => `${repo}#${n}`
 const tick = (env) => runTick({ ...env, now: Date.now() })
 const item = (env, n) => env.store.loadQueue().items.find((it) => it.number === n)
@@ -62,6 +63,10 @@ test('#38 SC2 policy：order_line_authors 不是 authors 子集时报错，带�
   assert.deepEqual(load(RULE).repos[MIVO].autoIntake.orderLineAuthors, [ME])
   assert.equal(load(HEAD_RULE).repos[MIVO].autoIntake.orderLineHead, true)
   assert.throws(() => load({ ...RULE, order_line_head: 'yes' }), /order_line_head 应为布尔值/)
+  assert.equal(load(HEAD_RULE).repos[MIVO].autoIntake.orderLineEvidenceAuthors, undefined)
+  assert.deepEqual(load({ ...HEAD_RULE, order_line_evidence_authors: [EVIDENCE_BOT] }).repos[MIVO].autoIntake.orderLineEvidenceAuthors, [EVIDENCE_BOT])
+  assert.throws(() => load({ ...RULE, order_line_evidence_authors: EVIDENCE_BOT }), /order_line_evidence_authors 应为数组/)
+  assert.throws(() => load({ ...RULE, order_line_evidence_authors: [''] }), /order_line_evidence_authors 应为数组，且每项是非空字符串/)
 })
 
 // SC3 ---------------------------------------------------------------------------------------------
@@ -128,6 +133,22 @@ test('#78 开关打开时要求当前 head 的判定记录', async () => {
   withEvidence.policy = toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: HEAD_RULE } } })
   await tick(withEvidence)
   assert.equal(item(withEvidence, 1).status, 'merged')
+})
+
+test('#78 order_line_evidence_authors 名单里的账号写的判定记录 → 接单；不符合条件的账号写的 → 不接单', async () => {
+  const body = `任务 issue：${MIVO}#1\n合并顺序：无（自检 ${MIVO_HEAD}）`
+  const by = (login) => ({ ...markedEvent('verdict_pass', 1, MIVO_HEAD), user: { login } })
+  const run = async (login) => {
+    const w = world({ 1: { ...pr(1, body), comments: [by(login)] } })
+    const e = await env(w.prs)
+    e.policy = toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: { ...HEAD_RULE, order_line_evidence_authors: [EVIDENCE_BOT] } } } })
+    return { e, result: await tick(e) }
+  }
+  const listed = await run(EVIDENCE_BOT)
+  assert.equal(item(listed.e, 1).status, 'merged')
+  const other = await run('someone-else[bot]')
+  assert.equal(item(other.e, 1), undefined)
+  assert.equal(typed(other.result.events, 'merge_order_evidence_unavailable').length, 1)
 })
 
 test('#38 SC3 本人 PR 没写合并顺序 → 不接单，发一次 merge_order_invalid（叫醒），下一轮同一原因不再发；补好后接单', async () => {

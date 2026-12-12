@@ -175,7 +175,7 @@ async function intakeRepo({ repo, rule, requireCurrentHead, queue, clientFor, sh
         continue
       }
       if (rule.orderLineHead) {
-        const headVerdict = await toOrderLineHeadVerdict({ body: pr.body, repo, number: pr.number, head, author: pr.user?.login, clientFor })
+        const headVerdict = await toOrderLineHeadVerdict({ body: pr.body, repo, number: pr.number, head, author: pr.user?.login, evidenceAuthors: rule.orderLineEvidenceAuthors, clientFor })
         if (!headVerdict.ok) {
           const notice = `${head}|${headVerdict.code}|${headVerdict.reason}`
           if (orderNotices[pr.number] !== notice) events.push({ type: headVerdict.code, repo, pr: pr.number, reason: headVerdict.reason })
