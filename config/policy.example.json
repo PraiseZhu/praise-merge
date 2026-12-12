@@ -34,17 +34,23 @@
     },
     "xindong/cindy-mivo-plugin": {
       "lane": "mivo",
-      "mivo_integration": false,
+      "mivo_integration": true,
       "mivo_ci_workflow": "checks.yml",
       "mivo_require_non_admin_approval": true,
+      "mivo_integration_id": null,
+      "mivo_integration_ci_required": false,
+      "mivo_integration_merge_method": "squash",
       "merge_method": "squash",
       "required_checks": ["mivo-policy", "mivo-verify", "review-pr"],
       "checks_integration_id": 15368,
-      "checks_status_creators": { "mivo-policy": "github-actions[bot]" },
+      "checks_status_creators": {
+        "mivo-policy": "github-actions[bot]",
+        "review-pr (integration)": "github-actions[bot]"
+      },
       "auto_intake": {
         "authors": ["PraiseZhu"],
         "label": "mivo-review:merge-ready",
-        "base": "main",
+        "base": ["main", "integration/*"],
         "label_actors": ["praisebuild[bot]"],
         "order_line_authors": ["PraiseZhu"]
       }

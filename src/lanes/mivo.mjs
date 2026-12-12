@@ -15,7 +15,7 @@
 // 依赖顺序由 tick 保证（依赖没 merged 就不会走到这里），所以有依赖的 PR 要等前一个真正合进去才处理。
 import { createFacts, isCheckRunCompleted } from '../facts.mjs'
 import { toMaintainerBypassVerdict } from '../maintainer-bypass.mjs'
-import { MIVO_INTEGRATION_MERGE_METHOD, MIVO_INTEGRATION_REVIEW_CHECK, toAuthorMismatch, toMivoBaseMismatch } from '../policy.mjs'
+import { MIVO_INTEGRATION_REVIEW_CHECK, toAuthorMismatch, toMivoBaseMismatch } from '../policy.mjs'
 import { AUTO_INTAKE_SESSION, toLabelActorVerdict, toLabelMissing } from '../auto-intake.mjs'
 import { toRequiredChecksVerdict } from '../mivo-required.mjs'
 import { toMivoApprovalVerdict } from '../mivo-approval.mjs'
@@ -72,7 +72,7 @@ export default {
       return verdict
     }
     const mainRed = (sha, ci) => withRedCause({ client, repo, toCheckVerdict: checkOtherAndCollect, workflow, budget: causeBudget, events: toMainRedEvents({ repo, laneState, sha, ci }) })
-    const watched = repoPolicy.mivoIntegration === false ? [] : await watchIntegrationBranches({ repo, client, laneState, toCheckVerdict: checkOtherAndCollect, openPrs, causeBudget })
+    const watched = repoPolicy.mivoIntegration === false ? [] : await watchIntegrationBranches({ repo, client, laneState, toCheckVerdict: checkOtherAndCollect, openPrs, causeBudget, workflow })
     const required = await toRequiredChecksVerdict({ client, repo, repoPolicy, branch: MAIN })
     if (!required.ok) {
       laneState.frozen = { reason: required.reason, at: new Date().toISOString() }
@@ -136,14 +136,15 @@ export default {
     if (pr.merged) return { status: 'merged', stopLane: true, reason: item.queueState === 'enqueued' ? 'merged_by_queue' : 'merged_elsewhere', events: [{ type: 'merged', repo: item.repo, pr: item.number, head: pr.head.sha }] }
     if (pr.state !== 'open') return { status: 'closed', reason: `pr_${pr.state}` }
     const head = pr.head.sha
-    const approvalRequired = repoPolicy.mivoRequireNonAdminApproval
+    // 新仓的非管理员批准只约束 main。integration-protect 不要求批准，子 PR 仍按检查和讨论门禁处理。
+    const base = item.base ?? MAIN
+    const approvalRequired = repoPolicy.mivoRequireNonAdminApproval && base === MAIN
     if (approvalRequired && item.mergeBlocked?.head === head) return { reason: item.mergeBlocked.reason }
     // 自动接单的 merge_blocked 条目换 head 后由 intakeAutoPrs 重新接单（通过标签或放行校验后再替换条目）；
     // 本轮还没满足接单条件时不把新 head 写进 seenHeads，避免后续标签就绪时被 seenHeads 拦住重接。
     if (item.status === 'merge_blocked' && item.sessionId === AUTO_INTAKE_SESSION) return { reason: item.mergeBlocked?.reason ?? item.reason }
     if (!item.seenHeads.includes(head)) item.seenHeads.push(head)
     // 授权时的目标分支；#20 之前入队的条目没有记录，那时只收 main
-    const base = item.base ?? MAIN
     if (repoPolicy.mivoIntegration === false) {
       const mismatch = toMivoBaseMismatch(repoPolicy, pr.base?.ref, item.repo) ?? toMivoBaseMismatch(repoPolicy, base, item.repo)
       if (mismatch) return { reason: mismatch }
@@ -171,7 +172,8 @@ export default {
     }
     if (target.hold) return { reason: target.hold, ...(targetEvents.length ? { events: targetEvents } : {}) }
 
-    const actor = await toAutoIntakeActorVerdict(item, pr, facts, approvalRequired)
+    if (repoPolicy.mivoIntegrationCiRequired === false && item.autoIntakeLabel && !item.autoIntakeBypassHead) item.autoIntakeRequireCurrentHead = true
+    const actor = await toAutoIntakeActorVerdict(item, pr, facts, Boolean(item.autoIntakeLabel && !item.autoIntakeBypassHead && item.autoIntakeRequireCurrentHead))
     // 读不到标签操作者记在条目上，本轮最后和接单出错一起决定叫不叫醒伙伴（见 auto-intake.mjs settleAutoIntakeErrors）
     if (actor?.readFailed) item.autoIntakeReadError = actor.reason
     else delete item.autoIntakeReadError
@@ -189,7 +191,8 @@ export default {
       return fresh.reason
     } : null
 
-    const result = await writeMivo({ item, gql, head, base, baseSha: target.sha, mergeQueue, mergeMethod: target.policy.mergeMethod, laneState, facts, client, shadow, verifyApproval })
+    const mergeMethod = item.syncMain && base !== MAIN ? 'merge' : target.policy.mergeMethod
+    const result = await writeMivo({ item, gql, head, base, baseSha: target.sha, mergeQueue, mergeMethod, laneState, facts, client, shadow, verifyApproval })
     return events.length ? { ...result, events: [...events, ...(result.events ?? [])] } : result
   },
 }
@@ -220,8 +223,11 @@ async function writeMivo({ item, gql, head, base, baseSha, mergeQueue, mergeMeth
 // 钉住的分支头按分支分开记在 laneState.checkedBaseShas，一个分支前进不影响别的分支。
 async function toIntegrationTarget({ repo, branch, repoPolicy, laneState, client, roundCache = createRoundLookupCache() }) {
   const requiredChecks = [...repoPolicy.requiredChecks.filter((context) => context !== 'review-pr'), MIVO_INTEGRATION_REVIEW_CHECK]
-  const policy = { ...repoPolicy, requiredChecks, mergeMethod: MIVO_INTEGRATION_MERGE_METHOD }
-  const rules = await toRequiredChecksVerdict({ client, repo, repoPolicy: policy, branch })
+  const statusCreators = new Map(repoPolicy.statusCreators ?? [])
+  for (const [context, login] of repoPolicy.mivoIntegrationStatusCreators ?? []) statusCreators.set(context, login)
+  const policy = { ...repoPolicy, requiredChecks, mergeMethod: repoPolicy.mivoIntegrationMergeMethod, statusCreators }
+  const integrationId = repoPolicy.mivoIntegrationId === undefined ? repoPolicy.integrationId : repoPolicy.mivoIntegrationId
+  const rules = await toRequiredChecksVerdict({ client, repo, repoPolicy: { ...policy, integrationId }, branch })
   if (!rules.ok) return { frozen: `${rules.reason}（${branch}）` }
   let sha
   try {
@@ -230,14 +236,14 @@ async function toIntegrationTarget({ repo, branch, repoPolicy, laneState, client
     if (err instanceof GitHubError && err.status === 404) return { hold: `base_branch_missing: ${branch} 不存在` }
     throw err
   }
-  const latest = await readBranchCiRun({ client, repo, branch, sha })
-  const ciHold = toCiRunHold(latest)
+  const latest = repoPolicy.mivoIntegrationCiRequired ? await readBranchCiRun({ client, repo, branch, sha, workflow: repoPolicy.mivoCiWorkflow }) : null
+  const ciHold = repoPolicy.mivoIntegrationCiRequired ? toCiRunHold(latest) : null
   if (ciHold) return { hold: `base_ci_not_success: ${branch} ${sha.slice(0, 8)} ${ciHold}` }
-  const verdict = await toCheckVerdict({ client, repo, sha, roundCache, budgetKey: 'other' })
-  const notGreen = toNotGreenText(verdict)
+  const verdict = repoPolicy.mivoIntegrationCiRequired ? await toCheckVerdict({ client, repo, sha, roundCache, budgetKey: 'other' }) : null
+  const notGreen = verdict ? toNotGreenText(verdict) : null
   if (notGreen) return { hold: `base_checks_not_green: ${branch} ${sha.slice(0, 8)} ${notGreen}`, events: verdict.events }
   laneState.checkedBaseShas = { ...laneState.checkedBaseShas, [branch]: sha }
-  return { policy, sha, events: verdict.events }
+  return { policy, sha, events: verdict?.events ?? [] }
 }
 
 // 从 Actions check run 的 details_url 提取同仓 workflow run 编号（形如 https://github.com/<owner>/<repo>/actions/runs/<run_id>/job/<job_id>）
@@ -394,12 +400,12 @@ async function readPrChangeBeforeWrite({ item, base, head, client, verifyApprova
     const verdict = await toMaintainerBypassVerdict({ facts, pr, repo: item.repo })
     if (!verdict.ok) changes.push(verdict.reason)
   }
+  if (item.autoIntakeLabel && !item.autoIntakeBypassHead && item.autoIntakeRequireCurrentHead && changes.length === 0) {
+    const actor = await toAutoIntakeActorVerdict(item, pr, facts, true)
+    if (actor && !actor.ok) changes.push(actor.reason)
+    if (actor?.readFailed) item.autoIntakeReadError = actor.reason
+  }
   if (verifyApproval && changes.length === 0) {
-    if (item.autoIntakeLabel && !item.autoIntakeBypassHead) {
-      const actor = await toAutoIntakeActorVerdict(item, pr, facts, true)
-      if (actor && !actor.ok) changes.push(actor.reason)
-      if (actor?.readFailed) item.autoIntakeReadError = actor.reason
-    }
     const reason = await verifyApproval(pr, facts)
     if (reason) changes.push(reason)
   }

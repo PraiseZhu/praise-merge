@@ -163,7 +163,7 @@ export async function withRedCause({ client, repo, events, toCheckVerdict, workf
 // 每轮看一遍在用的集成分支。状态记在 laneState.ciWatch[分支]：redSha 报过红的提交，greenSha 判过绿的提交（不再重查）。
 // openPrs：自动接单本轮已经拉到的开放 PR 列表，有就复用，一轮只发一次列表请求；没有（没开自动接单、列表请求失败）才自己拉。
 // 读开放 PR 或某个分支失败不打断本轮，只产生 ci_watch_failed（只进日志，不叫醒伙伴）。
-export async function watchIntegrationBranches({ repo, client, laneState, toCheckVerdict, openPrs, causeBudget }) {
+export async function watchIntegrationBranches({ repo, client, laneState, toCheckVerdict, openPrs, causeBudget, workflow = 'ci.yml' }) {
   let prs = openPrs
   if (!prs) {
     try {
@@ -183,7 +183,7 @@ export async function watchIntegrationBranches({ repo, client, laneState, toChec
     try {
       sha = (await client.request('GET', `/repos/${repo}/branches/${encodeURIComponent(branch)}`)).commit.sha
       if (state.greenSha === sha) continue
-      ci = await toBranchCiState({ client, repo, branch, sha, toCheckVerdict })
+      ci = await toBranchCiState({ client, repo, branch, sha, toCheckVerdict, workflow })
     } catch (err) {
       events.push({ type: 'ci_watch_failed', repo, branch, reason: `${branch} 读取失败（${err.message}）` })
       continue
@@ -193,7 +193,7 @@ export async function watchIntegrationBranches({ repo, client, laneState, toChec
       if (state.redSha !== sha) {
         state.redSha = sha
         const red = { type: 'integration_ci_red', repo, branch, head: sha, reason: `${branch} ${sha.slice(0, 8)} ${ci.detail}（在用的 PR：${numbers.map((n) => `#${n}`).join('、')}）`, owners: toBranchOwners(prs, repo, branch) }
-        events.push(...await withRedCause({ client, repo, events: [red], toCheckVerdict, budget: causeBudget }))
+        events.push(...await withRedCause({ client, repo, events: [red], toCheckVerdict, workflow, budget: causeBudget }))
       }
     } else if (ci.state === 'green') {
       if (state.redSha) events.push({ type: 'integration_ci_recovered', repo, branch, head: sha, reason: `${branch} ${sha.slice(0, 8)}` })

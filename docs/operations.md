@@ -33,13 +33,13 @@ node ~/praise-merge-runtime/scripts/doctor.mjs --config ~/praise-merge-runtime/c
 
 迁移当天，由 [换仓脚本](https://github.com/PraiseZhu/Review-PR/issues/265) 在 Mini 的 `~/praise-merge-runtime/config/policy.json` 的 `repos` 加入 `config/policy.example.json` 里的 `xindong/cindy-mivo-plugin` 条目。
 
-- 新仓只收 main：`mivo_integration: false`，`auto_intake.base: "main"`；用 `checks.yml` 检查当前 main 提交的 push CI，合并方式为 squash。
-- 新仓的三项必需检查：`mivo-policy` 是 `github-actions[bot]` 写的提交状态（见 `checks_status_creators`）；`mivo-verify` 和 `review-pr` 是 App 15368 写的检查运行。
+- 新仓收 `main` 和一层 `integration/*`：`mivo_integration: true`，`auto_intake.base: ["main", "integration/*"]`；集成分支不要求 `checks.yml` 的 push run，按分支头现有检查判定。集成分支子 PR 用 `mivo_integration_merge_method: "squash"`，把 `main` 同步进集成分支的 PR 用 merge commit。
+- 新仓集成分支规则不限定 `integration_id`，所以条目写 `mivo_integration_id: null`。PR 自身仍按 `checks_integration_id: 15368` 核对 `mivo-verify` 和 `review-pr (integration)`，`checks_status_creators` 登记 `mivo-policy` 和 `review-pr (integration)` 的 `github-actions[bot]` 写入方。
 - 新仓自动接单只认 PraiseBuild（`praisebuild[bot]`）在当前提交推送后打的 `mivo-review:merge-ready`；接单和写入前都核验，读不到推送时间时不采用标签并报告原因。新仓的作者白名单只有 `PraiseZhu`（2026-12-08 用户定：合并伙伴只做用户小范围的自动合并，各人 PR 的依赖和合并顺序在各自的 agent 里；以后再把小范围内的同事加进 `auto_intake.authors`）；老仓名单不变。维护者放行仍可代替自动接单标签，但不代替下述批准门槛；手动接单也不跳过批准门槛。
 - 启用 `mivo_require_non_admin_approval: true` 后，Praise Merge App 读取**目标仓**作者的权限。查实是 admin 时不要求批准；其他作者（包括权限读不到、会记录原因的情况）需要当前提交的批准，以及当前提交推送后由 `github-actions[bot]` 打的 `review:merge-ready`。标签与批准在写入前复核；读不到推送时间或批准证据时不合并。
 - GitHub 明确按规则拒合时，会记录原始原因和被挡住的提交，下一轮不会重试同一提交。同一 PR 推新提交后重新走门槛；同一提交修掉阻塞后，由操作者确认并重新发出明确的合并请求。
 
-部署本 PR 不会改线上配置。切换前保留旧仓原有条目；两段并存时，各按自己的规则接单。启用新条目前，确认 App 已获新仓权限（包括读取作者权限所需的 Administration: read），且新仓 main 的生效规则已要求这三项检查。缺一项必需检查时，合并伙伴会冻结新仓，不影响老仓。
+部署本 PR 不会自动改线上配置。换版后在合并伙伴运行配置 `~/praise-merge-runtime/config/policy.json` 的新仓条目同步以下字段：`mivo_integration` 改为 `true`，`mivo_integration_id` 写 `null`，`mivo_integration_ci_required` 写 `false`，新增 `mivo_integration_merge_method` 并写 `squash`，`auto_intake.base` 改为 `["main", "integration/*"]`，并在 `checks_status_creators` 登记 `review-pr (integration): github-actions[bot]`。切换前保留旧仓原有条目；两段并存时，各按自己的规则接单。启用新条目前，确认 App 已获新仓权限（包括读取作者权限所需的 Administration: read），且新仓 main 与 `integration/*` 的生效规则已要求这三项检查。缺一项必需检查时，合并伙伴会冻结新仓，不影响老仓。
 
 管理员作者无批准时，直接合并依赖[换仓脚本](https://github.com/PraiseZhu/Review-PR/issues/265)在迁移当天把 Praise Merge App 加入新仓 B 套规则集的绕过名单。本 PR 不设置绕过名单；评审讨论、CodeQL、代码质量等仍由生效的其他规则集拦截。
 
@@ -71,7 +71,7 @@ node ~/praise-merge-runtime/scripts/doctor.mjs --config ~/praise-merge-runtime/c
 
 ### 收到「praise-merge 合并请求」
 
-消息由 skill「合并」发来：第一行是 `praise-merge 合并请求`，后面是一个 JSON 代码块。
+消息由 skill「合并」发来：第一行是 `praise-merge 合并请求`，后面是一个 JSON 代码块。把 main 同步进 `integration/*` 的 PR 对应 `prs` 项写 `"sync_main": true`，引擎会用 merge commit 保留集成分支祖先关系。
 
 1. 把 JSON 原样写进 `~/.local/state/praise-merge/requests/<时间戳>.json`。
 2. 执行 `node ~/praise-merge-runtime/bin/praise-merge enqueue --file <那个文件>`，配置目录用 `PRAISE_MERGE_CONFIG=~/praise-merge-runtime/config`。
@@ -120,8 +120,8 @@ Mivo（`xindong/mivo-canvas-plugin`）的 PR 只收两种目标分支：`main` �
 | 分支头 CI | main 当前头满足工作流门槛且全部检查都绿（见下文「目标分支全绿才合」），否则暂停整条车道 | 同一条规则看该集成分支当前头，不满足只让这个 PR 留在队列（`base_ci_not_success` / `base_checks_not_green`），不挡 main 的 PR |
 | PR 自身 | 作者 PraiseZhu、praise-qa[bot]、huangkexin-commits 或 shaoshenze-rgb 或 zhanxinyi-lab（自动接单的条目还要仍带接单时的标签）、非 Draft、当前 head 的必需检查全过（写入方是 integration 15368）、讨论全解决、合并状态 CLEAN | 同左，审查检查换成 `review-pr (integration)` |
 | 落后时 | 合并状态 `CLEAN` 就直接合，不追 main（main 没开 strict，落后的 PR 一般是 `CLEAN`）；只有 `BEHIND` 才 `update-branch` 追 main | 同一条规则：`CLEAN` 直接合。集成分支 2026-11-12 起也关了 strict（用户定），落后的 PR 一般是 `CLEAN`；万一是 `BEHIND`，才 `update-branch` 追该集成分支，对着该分支本轮钉住的头比 |
-| 合并 | squash，锁定检查过的 head | merge（最近 5 个合进集成分支的 PR 3 个用 merge；squash 会丢同步 main 的祖先关系），锁定检查过的 head |
-| 合并后核对 | 合并提交唯一的父提交是检查时的 main 头，对不上就冻结（`merged_on_moved_main`） | 合并提交的父提交是检查时的集成分支头和 PR head，对不上就冻结（`merged_on_moved_base`） |
+| 合并 | squash，锁定检查过的 head | merge（旧仓保持 merge）；新仓按条目的 `mivo_integration_merge_method`，子 PR 用 squash，把 main 同步进集成分支的 PR 用 merge commit，锁定检查过的 head |
+| 合并后核对 | 合并提交唯一的父提交是检查时的 main 头，对不上就冻结（`merged_on_moved_main`） | 子 PR 的 squash 提交唯一父提交是检查时的集成分支头；同步 main 的 merge commit 有集成分支头和 PR head 两个父提交，对不上就冻结（`merged_on_moved_base`） |
 
 冻结范围不变：只冻结 Mivo 车道。main 和各集成分支的头分开记在车道状态里（`checkedMainSha`、`checkedBaseShas`），一个分支前进不会让另一个分支的 PR 被误判。main 不全绿时整条车道暂停，集成分支的 PR 也一起等。
 
