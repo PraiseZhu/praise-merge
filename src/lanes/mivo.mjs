@@ -17,6 +17,7 @@ import { createFacts, isCheckRunCompleted } from '../facts.mjs'
 import { toMaintainerBypassVerdict } from '../maintainer-bypass.mjs'
 import { MIVO_INTEGRATION_REVIEW_CHECK, toAuthorMismatch, toMivoBaseMismatch } from '../policy.mjs'
 import { AUTO_INTAKE_SESSION, toLabelActorVerdict, toLabelMissing } from '../auto-intake.mjs'
+import { toOrderLineHeadVerdict } from '../merge-order.mjs'
 import { toRequiredChecksVerdict } from '../mivo-required.mjs'
 import { toMivoApprovalVerdict } from '../mivo-approval.mjs'
 import { GitHubError } from '../github.mjs'
@@ -130,7 +131,7 @@ export default {
     return { events: [...watched, ...watchedEvents, ...verdict.events, ...events] }
   },
 
-  async process({ item, repoPolicy, laneState, client, facts, shadow }) {
+  async process({ item, repoPolicy, laneState, client, clientFor, facts, shadow }) {
     const pr = await facts.pr()
     // 别人合进去也会让目标分支前进：本轮停下，下一轮按新分支头的 CI 重判，不拿旧的分支头去合下一个
     if (pr.merged) return { status: 'merged', stopLane: true, reason: item.queueState === 'enqueued' ? 'merged_by_queue' : 'merged_elsewhere', events: [{ type: 'merged', repo: item.repo, pr: item.number, head: pr.head.sha }] }
@@ -179,7 +180,7 @@ export default {
     else delete item.autoIntakeReadError
     const approval = approvalRequired ? await toMivoApprovalVerdict({ facts, pr, repo: item.repo }) : null
     const allowedBlocked = approval?.admin && !mergeQueue
-    const failures = await toMivoFailures({ item, pr, gql, base, repoPolicy: target.policy, facts, actor, allowedBlocked })
+    const failures = await toMivoFailures({ item, pr, gql, base, repoPolicy: target.policy, facts, actor, allowedBlocked, clientFor })
     if (approval?.reason) failures.push(approval.reason)
     const events = [...targetEvents, ...toPermissionEvents(item, approval, head)]
     if (failures.length) return { reason: failures.join(' | '), events }
@@ -192,17 +193,17 @@ export default {
     } : null
 
     const mergeMethod = item.syncMain && base !== MAIN ? 'merge' : target.policy.mergeMethod
-    const result = await writeMivo({ item, gql, head, base, baseSha: target.sha, mergeQueue, mergeMethod, laneState, facts, client, shadow, verifyApproval })
+    const result = await writeMivo({ item, repoPolicy, gql, head, base, baseSha: target.sha, mergeQueue, mergeMethod, laneState, facts, client, clientFor, shadow, verifyApproval })
     return events.length ? { ...result, events: [...events, ...(result.events ?? [])] } : result
   },
 }
 
 // helpers
 
-async function writeMivo({ item, gql, head, base, baseSha, mergeQueue, mergeMethod, laneState, facts, client, shadow, verifyApproval }) {
-  const recheck = () => readPrChangeBeforeWrite({ item, base, head, client, verifyApproval })
+async function writeMivo({ item, repoPolicy, gql, head, base, baseSha, mergeQueue, mergeMethod, laneState, facts, client, clientFor, shadow, verifyApproval }) {
+  const recheck = () => readPrChangeBeforeWrite({ item, repoPolicy, base, head, client, clientFor, verifyApproval })
   if (mergeQueue) {
-    const changed = item.autoIntakeBypassHead || verifyApproval ? await recheck() : null
+    const changed = item.autoIntakeBypassHead || (item.orderFromBody && repoPolicy.autoIntake?.orderLineHead) || verifyApproval ? await recheck() : null
     return changed ? { reason: changed } : toEnqueue({ item, gql, head, client, shadow })
   }
   if (!baseSha) return { stopLane: true, reason: 'main_not_checked: 本轮没有确认 main 的 CI，跳过' }
@@ -384,7 +385,7 @@ async function readAllPages(client, path, field) {
 // 写请求之前不走 facts 缓存重读 PR：从快照到写之间（要读规则、分支头、CI、检查），PR 可能被改到别的分支或换了 head，
 // 而合并接口只锁 head（sha）、update-branch 只锁 expected_head_sha，都锁不住目标分支。影子模式也先复核，判断和真合并一致。
 // 重读到写请求之间仍有极短窗口，GitHub 没有锁 base 的参数，关不死。
-async function readPrChangeBeforeWrite({ item, base, head, client, verifyApproval }) {
+async function readPrChangeBeforeWrite({ item, repoPolicy, base, head, client, clientFor, verifyApproval }) {
   const pr = await client.request('GET', `/repos/${item.repo}/pulls/${item.number}`)
   const changes = []
   if (pr.state !== 'open') changes.push(`state 期望 open，实际 ${pr.state}`)
@@ -404,6 +405,10 @@ async function readPrChangeBeforeWrite({ item, base, head, client, verifyApprova
     const actor = await toAutoIntakeActorVerdict(item, pr, facts, true)
     if (actor && !actor.ok) changes.push(actor.reason)
     if (actor?.readFailed) item.autoIntakeReadError = actor.reason
+  }
+  if (item.orderFromBody && repoPolicy.autoIntake?.orderLineHead && changes.length === 0) {
+    const verdict = await toOrderLineHeadVerdict({ body: pr.body, repo: item.repo, number: item.number, head, author: pr.user?.login, clientFor })
+    if (!verdict.ok) changes.push(`${verdict.code}: ${verdict.reason}`)
   }
   if (verifyApproval && changes.length === 0) {
     const reason = await verifyApproval(pr, facts)
@@ -545,7 +550,7 @@ function toPermissionEvents(item, approval, head) {
   return notice ? [{ type: 'mivo_author_permission_unknown', repo: item.repo, pr: item.number, head, reason }] : []
 }
 
-async function toMivoFailures({ item, pr, gql, base, repoPolicy, facts, actor, allowedBlocked }) {
+async function toMivoFailures({ item, pr, gql, base, repoPolicy, facts, actor, allowedBlocked, clientFor }) {
   const failures = []
   const authorMismatch = toAuthorMismatch('mivo', pr.user?.login)
   if (authorMismatch) failures.push(`author: ${authorMismatch}`)
@@ -553,6 +558,10 @@ async function toMivoFailures({ item, pr, gql, base, repoPolicy, facts, actor, a
   const labelMissing = toLabelMissing(item, pr)
   if (labelMissing) failures.push(labelMissing)
   if (actor && !actor.ok) failures.push(actor.reason)
+  if (item.orderFromBody && repoPolicy.autoIntake?.orderLineHead) {
+    const verdict = await toOrderLineHeadVerdict({ body: pr.body, repo: item.repo, number: item.number, head: pr.head.sha, author: pr.user?.login, clientFor })
+    if (!verdict.ok) failures.push(`${verdict.code}: ${verdict.reason}`)
+  }
   if (pr.draft) failures.push('not_draft: draft')
   if (pr.base.ref !== base) failures.push(`base: 期望 ${base}，实际 ${pr.base.ref}`)
   const states = await facts.checkStates(pr.head.sha)

@@ -12,6 +12,7 @@ const ME = 'PraiseZhu'
 const BOT = 'praise-qa[bot]'
 const LABEL = 'review:merge-ready'
 const RULE = { authors: [BOT, ME], label: LABEL, base: 'main', label_actors: ['praisebuild[bot]', ME], order_line_authors: [ME] }
+const HEAD_RULE = { ...RULE, order_line_head: true }
 const id = (n, repo = MIVO) => `${repo}#${n}`
 const tick = (env) => runTick({ ...env, now: Date.now() })
 const item = (env, n) => env.store.loadQueue().items.find((it) => it.number === n)
@@ -46,12 +47,21 @@ test('#38 SC1 解析：缺行、多行、看不懂、依赖自己都无效，原
   assert.match(toMergeOrder('合并顺序：等 #5', MIVO, 5).reason, /依赖了自己/)
 })
 
+test('#78 解析可选自检版本号，旧写法不返回新字段', () => {
+  const head = MIVO_HEAD
+  assert.deepEqual(toMergeOrder(`合并顺序：无（自检 ${head}）`, MIVO, 5), { ok: true, after: [], selfCheckHead: head })
+  assert.deepEqual(toMergeOrder(`合并顺序：等 #12 合入后（自检 ${head}）`, MIVO, 5), { ok: true, after: [id(12)], selfCheckHead: head })
+  assert.deepEqual(toMergeOrder('合并顺序：无', MIVO, 5), { ok: true, after: [] })
+})
+
 // SC2 ---------------------------------------------------------------------------------------------
 test('#38 SC2 policy：order_line_authors 不是 authors 子集时报错，带条目名；合法时解析出来', () => {
   const load = (rule) => toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: rule } } })
   assert.throws(() => load({ ...RULE, authors: [BOT] }), new RegExp(`${MIVO}\\.auto_intake\\.order_line_authors 只能是 authors 里的账号.*实际 PraiseZhu`))
   assert.throws(() => load({ ...RULE, order_line_authors: 'PraiseZhu' }), /order_line_authors 应为数组/)
   assert.deepEqual(load(RULE).repos[MIVO].autoIntake.orderLineAuthors, [ME])
+  assert.equal(load(HEAD_RULE).repos[MIVO].autoIntake.orderLineHead, true)
+  assert.throws(() => load({ ...RULE, order_line_head: 'yes' }), /order_line_head 应为布尔值/)
 })
 
 // SC3 ---------------------------------------------------------------------------------------------
@@ -61,6 +71,63 @@ test('#38 SC3 本人 PR 合并顺序有效 → 接单并合并；接单记录写
   assert.equal(item(e, 1).status, 'merged')
   assert.equal(item(e, 1).authorizationText, ORDER_INTAKE_TEXT)
   assert.equal(item(e, 1).orderFromBody, true)
+})
+
+const markedEvent = (type, prNumber, head) => ({
+  id: 1,
+  user: { login: ME },
+  body: `批准执行${type} x\n\n<!-- approve-exec:event v1 ${JSON.stringify({ type, ref: `${MIVO}#1`, pr: prNumber, head })} -->`,
+})
+const markedEventWithRef = (ref, type, prNumber, head) => ({
+  id: 1,
+  user: { login: ME },
+  body: `批准执行${type} x\n\n<!-- approve-exec:event v1 ${JSON.stringify({ type, ref, pr: prNumber, head })} -->`,
+})
+
+test('#78 开关打开时要求当前 head 的判定记录', async () => {
+  const body = (suffix) => `任务 issue：${MIVO}#1\n合并顺序：无${suffix}`
+  const missing = await env({ 1: pr(1, body('')) }, { })
+  missing.policy = toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: HEAD_RULE } } })
+  const missingResult = await tick(missing)
+  assert.equal(item(missing, 1), undefined)
+  assert.equal(typed(missingResult.events, 'merge_order_head_missing').length, 1)
+
+  const mismatch = await env({ 1: pr(1, body(`（自检 ${'e'.repeat(40)}）`)) })
+  mismatch.policy = toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: HEAD_RULE } } })
+  const mismatchResult = await tick(mismatch)
+  assert.equal(typed(mismatchResult.events, 'merge_order_head_mismatch').length, 1)
+
+  const noEvidenceWorld = world({ 1: pr(1, body(`（自检 ${MIVO_HEAD}）`)) })
+  const noEvidence = await env(noEvidenceWorld.prs)
+  noEvidence.policy = toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: HEAD_RULE } } })
+  const noEvidenceResult = await tick(noEvidence)
+  assert.equal(typed(noEvidenceResult.events, 'merge_order_evidence_unavailable').length, 1)
+
+  const readFailureWorld = world({ 1: pr(1, body(`（自检 ${MIVO_HEAD}）`)) })
+  readFailureWorld.commentsStatus = 403
+  const readFailure = await env(readFailureWorld.prs)
+  readFailure.policy = toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: HEAD_RULE } } })
+  const readFailureResult = await tick(readFailure)
+  assert.equal(typed(readFailureResult.events, 'merge_order_evidence_unavailable').length, 1)
+
+  const wrongRefWorld = world({ 1: { ...pr(1, body(`（自检 ${MIVO_HEAD}）`)), comments: [markedEventWithRef('xindong/other#1', 'verdict_pass', 1, MIVO_HEAD)] } })
+  const wrongRef = await env(wrongRefWorld.prs)
+  wrongRef.policy = toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: HEAD_RULE } } })
+  const wrongRefResult = await tick(wrongRef)
+  assert.equal(typed(wrongRefResult.events, 'merge_order_evidence_unavailable').length, 1)
+
+  const manyComments = Array.from({ length: 1000 }, (_, i) => ({ ...markedEvent('verdict_pass', 1, MIVO_HEAD), id: i + 1, body: i === 999 ? markedEvent('verdict_pass', 1, MIVO_HEAD).body : 'unrelated' }))
+  const manyCommentsWorld = world({ 1: { ...pr(1, body(`（自检 ${MIVO_HEAD}）`)), comments: manyComments } })
+  const manyCommentsEnv = await env(manyCommentsWorld.prs)
+  manyCommentsEnv.policy = toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: HEAD_RULE } } })
+  await tick(manyCommentsEnv)
+  assert.equal(item(manyCommentsEnv, 1).status, 'merged')
+
+  const withEvidenceWorld = world({ 1: { ...pr(1, body(`（自检 ${MIVO_HEAD}）`)), comments: [markedEvent('verdict_pass', 1, MIVO_HEAD)] } })
+  const withEvidence = await env(withEvidenceWorld.prs)
+  withEvidence.policy = toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: HEAD_RULE } } })
+  await tick(withEvidence)
+  assert.equal(item(withEvidence, 1).status, 'merged')
 })
 
 test('#38 SC3 本人 PR 没写合并顺序 → 不接单，发一次 merge_order_invalid（叫醒），下一轮同一原因不再发；补好后接单', async () => {

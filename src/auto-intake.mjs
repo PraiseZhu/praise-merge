@@ -10,7 +10,7 @@ import { toMaintainerBypassVerdict } from './maintainer-bypass.mjs'
 import { FINAL_STATUSES } from './queue.mjs'
 import { toPrId } from './request.mjs'
 import { createFacts } from './facts.mjs'
-import { toMergeOrder } from './merge-order.mjs'
+import { toMergeOrder, toOrderLineHeadVerdict } from './merge-order.mjs'
 import { MIVO_COLLEAGUE_AUTHORS, MIVO_INTEGRATION_WILDCARD, toIntakeBaseMatch } from './policy.mjs'
 
 export const AUTO_INTAKE_SESSION = 'auto-intake'
@@ -174,6 +174,15 @@ async function intakeRepo({ repo, rule, requireCurrentHead, queue, clientFor, sh
         seenNotices[pr.number] = notice
         continue
       }
+      if (rule.orderLineHead) {
+        const headVerdict = await toOrderLineHeadVerdict({ body: pr.body, repo, number: pr.number, head, author: pr.user?.login, clientFor })
+        if (!headVerdict.ok) {
+          const notice = `${head}|${headVerdict.code}|${headVerdict.reason}`
+          if (orderNotices[pr.number] !== notice) events.push({ type: headVerdict.code, repo, pr: pr.number, reason: headVerdict.reason })
+          seenNotices[pr.number] = notice
+          continue
+        }
+      }
     }
     const item = {
       id,
@@ -196,6 +205,7 @@ async function intakeRepo({ repo, rule, requireCurrentHead, queue, clientFor, sh
       ...(bypass ? { autoIntakeBypassHead: head } : {}),
       autoIntakeLabelActors: [...rule.labelActors],
       ...(needsOrder ? { orderFromBody: true } : {}),
+      ...(needsOrder && rule.orderLineHead ? { orderLineHeadRequired: true } : {}),
       // 重接单替换的是用户说「合并」交来的条目时，保留请求里的依赖：正文写「无」也不能清掉用户指定的顺序；
       // 记下来，下次再重接单（上一条已是自动条目）时还能取到
       ...(pinnedAfter(prev).length ? { pinnedAfter: pinnedAfter(prev) } : {}),
