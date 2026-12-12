@@ -74,7 +74,7 @@ export async function toOrderLineHeadVerdict({ body, repo, number, head, author,
     try {
       const event = JSON.parse(marked[1])
       return HEAD_EVENT_TYPES.has(event?.type)
-        && event.ref === `${task.repo}#${task.number}`
+        && String(event.ref ?? '').toLowerCase() === `${task.repo}#${task.number}`
         && event.pr === number
         && String(event.head ?? '').toLowerCase() === order.selfCheckHead
     } catch {
