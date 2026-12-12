@@ -149,6 +149,7 @@ bin/praise-merge attest --repo PraiseZhu/project-keel --pr 12 --head <审查实�
 - **接单出错不中断本轮**：列表请求失败（5xx、限流）、接单时读不到标签操作者，或已在队列的自动接单条目处理时读不到标签操作者（条目照旧不合），都照常处理队列里已有的条目，本轮最后合成一条原因，记一条 `auto_intake_failed`（叫醒伙伴）。原因按 PR 号排序，列表换了顺序不算原因变了。同一原因接着失败只记日志 `auto_intake_still_failing`，不再叫醒；恢复时记一条 `auto_intake_recovered`（叫醒伙伴）。已入队条目这一轮没轮到处理时沿用上次的结果，不算恢复。
 - Mivo 车道冻结时不列 PR、不接单，解冻后下一轮再接。
 - **本人 PR 按正文合并顺序**（#38，2026-11-08 起）：`order_line_authors` 里的作者（PraiseZhu）开的 PR，正文必须有一行 `合并顺序：…`，由写 PR 的会话填，伙伴不盲合。`合并顺序：无`（或 `无依赖`）表示没有依赖；否则这一行里每个 `#号`（本仓）或 `owner/repo#号` 都是依赖，例如 `合并顺序：等 #12、xindong/mivo-canvas-plugin#13 合入后`。HTML 注释里的不算。
+  - 可选的 `auto_intake.order_line_head` 默认关闭。打开后，行末还要写 `（自检 <40 位 sha>）`，这个 sha 必须等于当前 PR head，并且 PR 首行 `任务 issue：owner/repo#号` 指向的任务 issue 上要有作者写入的同一 PR、同一 head 的 `verdict_pass` 或 `prereview` 判定记录。缺少行内版本号、版本号不匹配或判定记录不可读时不接单，分别记 `merge_order_head_missing`、`merge_order_head_mismatch`、`merge_order_evidence_unavailable`。写入前会再次核对，开关默认关闭，回滚时关闭开关即可。
   - 没有这一行、有多行、既不是「无」也找不出 PR 号、依赖了自己：不接单，记一条 `merge_order_invalid`（叫醒伙伴）。同一 PR 同一 head 同一原因只报一次；会话补好正文后下一轮就接。
   - 接单后每轮处理前重新读正文，以最新的「合并顺序」为准。依赖在队列里已合入、或 GitHub 上已合入 → 满足；还开着 → 等，原因 `等依赖合入: …`，依赖不必在队列里；依赖关闭但没合入、读不到（不在 App 安装范围或请求失败）、正文变成无效 → 不合，记一条 `merge_order_blocked`（叫醒伙伴，原因不变不重复报）。
   - 接单记录的 `authorization_text` 是「2026-11-08 用户定：本人 Mivo PR 按正文「合并顺序」自动合」。其余规则（标签由审查机挂、门禁、main 全绿、一次合一个）和 bot PR 一样。bot PR 不要求这一行。

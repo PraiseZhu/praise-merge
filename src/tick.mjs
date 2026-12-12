@@ -91,7 +91,7 @@ export async function runTick({ store, policy, gates, lanes, clientFor, shadow, 
           continue
         }
 
-        const result = await lane.process({ item, repoPolicy, laneState, client, facts, gates, now, shadow })
+        const result = await lane.process({ item, repoPolicy, laneState, client, clientFor, facts, gates, now, shadow })
         emit(result.events)
         if (result.status) setStatus(item, result.status, result.reason)
         else if (result.reason) item.reason = result.reason

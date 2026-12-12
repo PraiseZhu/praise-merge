@@ -7,6 +7,10 @@ import { toPrId } from './request.mjs'
 const LINE_RE = /^\s*(?:[-*]\s*)?合并顺序\s*[：:]\s*(.*?)\s*$/
 const REF_RE = /(?:([\w.-]+\/[\w.-]+))?#(\d+)/g
 const NONE_RE = /^(无|无依赖|none)(?:[\s，,。.（(].*)?$/i
+const SELF_CHECK_RE = /^(.*?)\s*[（(]\s*自检\s+([0-9a-f]{40})\s*[）)]\s*$/i
+const TASK_ISSUE_RE = /^任务 issue\s*[：:]\s*([\w.-]+\/[\w.-]+)#(\d+)\s*$/
+const EVENT_MARK_RE = /<!-- approve-exec:event v1 (\{.*?\}) -->/s
+const HEAD_EVENT_TYPES = new Set(['verdict_pass', 'prereview'])
 
 const stripComments = (text) => String(text ?? '').replace(/<!--[\s\S]*?-->/g, '')
 
@@ -15,15 +19,67 @@ export function toMergeOrder(body, repo, number) {
   const lines = stripComments(body).split(/\r?\n/).map((l) => l.match(LINE_RE)).filter(Boolean)
   if (lines.length === 0) return { ok: false, reason: 'PR 正文缺少「合并顺序：」一行' }
   if (lines.length > 1) return { ok: false, reason: `PR 正文有 ${lines.length} 行「合并顺序：」，只能有一行` }
-  const value = lines[0][1]
+  const rawValue = lines[0][1]
+  const selfCheck = rawValue.match(SELF_CHECK_RE)
+  const value = selfCheck ? selfCheck[1].trim() : rawValue
+  const selfCheckHead = selfCheck ? selfCheck[2].toLowerCase() : null
   const refs = [...value.matchAll(REF_RE)].map((m) => toPrId(m[1] ?? repo, Number(m[2])))
   if (refs.length === 0) {
-    if (NONE_RE.test(value)) return { ok: true, after: [] }
+    if (NONE_RE.test(value)) return { ok: true, after: [], ...(selfCheckHead ? { selfCheckHead } : {}) }
     return { ok: false, reason: `「合并顺序：${value}」看不懂：没有依赖写「无」，有依赖写 #号 或 owner/repo#号` }
   }
   const self = toPrId(repo, number)
   if (refs.includes(self)) return { ok: false, reason: `「合并顺序」里依赖了自己（${self}）` }
-  return { ok: true, after: [...new Set(refs)] }
+  return { ok: true, after: [...new Set(refs)], ...(selfCheckHead ? { selfCheckHead } : {}) }
+}
+
+export function toTaskIssueRef(body) {
+  const firstLine = String(body ?? '').split(/\r?\n/, 1)[0].trim()
+  const match = firstLine.match(TASK_ISSUE_RE)
+  return match ? { repo: match[1].toLowerCase(), number: Number(match[2]) } : null
+}
+
+async function readIssueComments(client, repo, number) {
+  const comments = []
+  for (let page = 1; page <= 10; page++) {
+    const batch = await client.request('GET', `/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`)
+    if (!Array.isArray(batch)) throw new Error('任务 issue 评论响应无效')
+    comments.push(...batch)
+    if (batch.length < 100) return comments
+  }
+  throw new Error(`任务 issue 评论超过 1000 条`)
+}
+
+// 开关打开时，正文行里的自检 head 必须有对应任务 issue 判定事件。
+// 只采信 PR 作者写的 verdict_pass / prereview 事件，避免复制的评论成为放行依据。
+export async function toOrderLineHeadVerdict({ body, repo, number, head, author, clientFor }) {
+  const order = toMergeOrder(body, repo, number)
+  if (!order.ok) return { ok: false, code: 'merge_order_invalid', reason: order.reason }
+  if (!order.selfCheckHead) return { ok: false, code: 'merge_order_head_missing', reason: '「合并顺序」缺少「自检 <40 位 sha>」' }
+  if (order.selfCheckHead !== String(head ?? '').toLowerCase()) {
+    return { ok: false, code: 'merge_order_head_mismatch', reason: `「合并顺序」自检 head ${order.selfCheckHead.slice(0, 8)} 与当前 head ${String(head ?? '').slice(0, 8)} 不一致` }
+  }
+  const task = toTaskIssueRef(body)
+  if (!task) return { ok: false, code: 'merge_order_evidence_unavailable', reason: 'PR 正文首行缺少有效的「任务 issue：」引用' }
+  let comments
+  try {
+    comments = await readIssueComments(clientFor(task.repo), task.repo, task.number)
+  } catch (err) {
+    return { ok: false, code: 'merge_order_evidence_unavailable', reason: `读不到任务 issue 判定记录（${err.message}）` }
+  }
+  const found = comments.some((comment) => {
+    if (String(comment?.user?.login ?? '').toLowerCase() !== String(author ?? '').toLowerCase()) return false
+    const marked = String(comment.body ?? '').match(EVENT_MARK_RE)
+    if (!marked) return false
+    try {
+      const event = JSON.parse(marked[1])
+      return HEAD_EVENT_TYPES.has(event?.type) && event.pr === number && String(event.head ?? '').toLowerCase() === order.selfCheckHead
+    } catch {
+      return false
+    }
+  })
+  if (!found) return { ok: false, code: 'merge_order_evidence_unavailable', reason: `任务 issue 没有当前 head ${order.selfCheckHead.slice(0, 8)} 的判定记录` }
+  return { ok: true, order }
 }
 
 // 按正文自动接单的条目（orderFromBody），每轮处理前重新读正文、按最新的「合并顺序」判断依赖。

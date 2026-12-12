@@ -140,7 +140,9 @@ function toAutoIntake(name, entry, mivoIntegration) {
   if (!Array.isArray(orderLineAuthors)) throw new Error(`${name}.auto_intake.order_line_authors 应为数组`)
   const outsider = orderLineAuthors.find((login) => !raw.authors.includes(login))
   if (outsider !== undefined) throw new Error(`${name}.auto_intake.order_line_authors 只能是 authors 里的账号（${raw.authors.join('、')}），实际 ${outsider}`)
-  return { authors: [...raw.authors], label: raw.label, bases: [...bases], labelActors: [...actors], orderLineAuthors: [...orderLineAuthors] }
+  const orderLineHead = raw.order_line_head ?? false
+  if (typeof orderLineHead !== 'boolean') throw new Error(`${name}.auto_intake.order_line_head 应为布尔值`)
+  return { authors: [...raw.authors], label: raw.label, bases: [...bases], labelActors: [...actors], orderLineAuthors: [...orderLineAuthors], ...(orderLineHead ? { orderLineHead: true } : {}) }
 }
 
 // 通知配置（feishu、cindy_group）：strictNotify 为 false 时写坏按没配（null）处理，不抛错。

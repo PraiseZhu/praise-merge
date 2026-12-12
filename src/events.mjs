@@ -9,7 +9,7 @@
 // check_suite_resolved（#74）：按提交查到的列表里找不到所属 workflow run 时按运行编号直接查成功，只进日志，不叫醒（不加进 WAKE_TYPES）
 export const WAKE_TYPES = new Set([
   'auto_intake', 'auto_intake_failed', 'auto_intake_recovered', 'merged', 'enqueued', 'dequeued', 'expired', 'rejected', 'closed', 'blocked_by_dependency',
-  'merge_refused', 'merge_retryable', 'merge_blocked', 'mivo_author_permission_unknown', 'merge_order_invalid', 'merge_order_blocked', 'lane_frozen', 'lane_paused', 'lane_pause_reminder', 'lane_resumed', 'health_alert', 'request_rejected',
+  'merge_refused', 'merge_retryable', 'merge_blocked', 'mivo_author_permission_unknown', 'merge_order_invalid', 'merge_order_blocked', 'merge_order_head_missing', 'merge_order_head_mismatch', 'merge_order_evidence_unavailable', 'lane_frozen', 'lane_paused', 'lane_pause_reminder', 'lane_resumed', 'health_alert', 'request_rejected',
   'main_ci_red', 'integration_ci_red', 'integration_ci_recovered',
 ])
 

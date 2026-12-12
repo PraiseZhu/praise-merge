@@ -16,6 +16,21 @@ const behindWorld = (world) => {
   return world
 }
 
+test('写前复核：order_line_head 开关打开后正文版本号被改掉 → 不写入', async () => {
+  const head = 'd'.repeat(40)
+  const rule = { authors: ['PraiseZhu'], label: 'review:merge-ready', base: 'main', label_actors: ['praisebuild[bot]'], order_line_authors: ['PraiseZhu'], order_line_head: true }
+  const event = { id: 1, user: { login: 'PraiseZhu' }, body: `<!-- approve-exec:event v1 ${JSON.stringify({ type: 'verdict_pass', ref: `${MIVO}#1`, pr: 1, head })} -->` }
+  const validBody = `任务 issue：${MIVO}#1\n合并顺序：无（自检 ${head}）`
+  const world = makeMivoWorld({ mergeQueue: null })
+  world.prs[1].rest = { ...world.prs[1].rest, body: validBody, labels: [{ name: rule.label }] }
+  world.prs[1].restOnReread = { body: '任务 issue：x/y#1\n合并顺序：无' }
+  world.prs[1].comments = [event]
+  const env = await makeMivoEnv({ world, autoIntake: rule })
+  await tick(env)
+  assert.deepEqual(writes(env), [])
+  assert.match(item(env).reason, /pr_changed_before_write: merge_order_head_missing/)
+})
+
 const cases = [
   ['合并前 integration/x → main', intWorld(), MIVO_INT, { base: { ref: 'main' } }, /pr_changed_before_write: base 期望 integration\/x，实际 main/],
   ['合并前 integration/x → integration/y（同一规则集，审查检查仍有效）', intWorld(), MIVO_INT, { base: { ref: 'integration/y' } }, /pr_changed_before_write: base 期望 integration\/x，实际 integration\/y/],
