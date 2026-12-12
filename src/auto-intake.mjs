@@ -79,7 +79,7 @@ export async function intakeAutoPrs({ queue, policy, laneStates, clientFor, shad
   for (const [repo, repoPolicy] of Object.entries(policy.repos)) {
     const rule = repoPolicy.autoIntake
     if (!rule || laneStates[repo]?.frozen) continue
-    errors[repo] = await intakeRepo({ repo, rule, requireCurrentHead: repoPolicy.mivoRequireNonAdminApproval, queue, clientFor, shadow, now, events, openPrs, laneState: (laneStates[repo] ??= {}) })
+    errors[repo] = await intakeRepo({ repo, rule, requireCurrentHead: repoPolicy.mivoRequireNonAdminApproval || repoPolicy.mivoIntegrationCiRequired === false, queue, clientFor, shadow, now, events, openPrs, laneState: (laneStates[repo] ??= {}) })
   }
   return { events, errors, openPrs }
 }
@@ -191,6 +191,8 @@ async function intakeRepo({ repo, rule, requireCurrentHead, queue, clientFor, sh
       headShaAtAuth: head,
       seenHeads: [...new Set([...(prev?.seenHeads ?? []), head])],
       autoIntakeLabel: rule.label,
+      ...(requireCurrentHead ? { autoIntakeRequireCurrentHead: true } : {}),
+      ...(pr.base?.ref?.startsWith('integration/') && pr.head?.ref === 'main' ? { syncMain: true } : {}),
       ...(bypass ? { autoIntakeBypassHead: head } : {}),
       autoIntakeLabelActors: [...rule.labelActors],
       ...(needsOrder ? { orderFromBody: true } : {}),

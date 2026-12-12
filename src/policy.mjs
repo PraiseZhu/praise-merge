@@ -80,6 +80,8 @@ export function toPolicy(raw) {
     if ((mivoIntegrationId !== null && !Number.isInteger(mivoIntegrationId)) || (entry.lane !== 'mivo' && entry.mivo_integration_id !== undefined)) throw new Error(`${name}.mivo_integration_id 仅用于 mivo 车道，应为整数或 null`)
     const mivoCiWorkflow = entry.mivo_ci_workflow === undefined ? 'ci.yml' : entry.mivo_ci_workflow
     if (typeof mivoCiWorkflow !== 'string' || !/^[\w.-]+\.ya?ml$/.test(mivoCiWorkflow) || (entry.lane !== 'mivo' && entry.mivo_ci_workflow !== undefined)) throw new Error(`${name}.mivo_ci_workflow 仅用于 mivo 车道，应为 workflow 文件名`)
+    const mivoIntegrationCiRequired = entry.mivo_integration_ci_required === undefined ? true : entry.mivo_integration_ci_required
+    if (typeof mivoIntegrationCiRequired !== 'boolean' || (entry.lane !== 'mivo' && entry.mivo_integration_ci_required !== undefined)) throw new Error(`${name}.mivo_integration_ci_required 仅用于 mivo 车道，应为布尔值`)
     const mivoIntegrationMergeMethod = entry.mivo_integration_merge_method ?? 'merge'
     if (!MERGE_METHODS.has(mivoIntegrationMergeMethod) || (entry.lane !== 'mivo' && entry.mivo_integration_merge_method !== undefined)) throw new Error(`${name}.mivo_integration_merge_method 仅用于 mivo 车道，应为 squash、merge 或 rebase`)
     const mivoIntegrationStatusCreators = entry.mivo_integration_status_creators === undefined ? new Map() : toIntegrationStatusCreators(name, entry)
@@ -87,7 +89,7 @@ export function toPolicy(raw) {
     const parsed = { name, lane: entry.lane, requiredChecks: allChecks ? ALL_CHECKS : entry.required_checks.map(String), e2e, mergeMethod, integrationId, autoIntake }
     const mivoRequireNonAdminApproval = entry.mivo_require_non_admin_approval === undefined ? false : entry.mivo_require_non_admin_approval
     if (typeof mivoRequireNonAdminApproval !== 'boolean' || (entry.lane !== 'mivo' && entry.mivo_require_non_admin_approval !== undefined)) throw new Error(name + '.mivo_require_non_admin_approval 仅用于 mivo 车道，应为布尔值')
-    if (entry.lane === 'mivo') Object.assign(parsed, { mivoIntegration, mivoIntegrationId, mivoCiWorkflow, mivoIntegrationMergeMethod, mivoIntegrationStatusCreators, mivoRequireNonAdminApproval })
+    if (entry.lane === 'mivo') Object.assign(parsed, { mivoIntegration, mivoIntegrationId, mivoCiWorkflow, mivoIntegrationCiRequired, mivoIntegrationMergeMethod, mivoIntegrationStatusCreators, mivoRequireNonAdminApproval })
     if (entry.checks_status_creators !== undefined) parsed.statusCreators = toStatusCreators(name, entry)
     if (wildcard) defaults[owner] = parsed
     else repos[key] = parsed
@@ -99,7 +101,7 @@ function toStatusCreators(name, entry) {
   const raw = entry.checks_status_creators
   if (entry.lane !== 'mivo' || !raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`${name}.checks_status_creators 仅用于 mivo 车道，应为对象`)
   for (const [context, login] of Object.entries(raw)) {
-    if (!entry.required_checks.includes(context) || typeof login !== 'string' || !login.trim()) throw new Error(`${name}.checks_status_creators.${context} 应为必需检查对应的非空 GitHub 账号`)
+    if ((!entry.required_checks.includes(context) && context !== MIVO_INTEGRATION_REVIEW_CHECK) || typeof login !== 'string' || !login.trim()) throw new Error(`${name}.checks_status_creators.${context} 应为必需检查对应的非空 GitHub 账号`)
   }
   return new Map(Object.entries(raw))
 }
@@ -108,7 +110,7 @@ function toIntegrationStatusCreators(name, entry) {
   const raw = entry.mivo_integration_status_creators
   if (entry.lane !== 'mivo' || !raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`${name}.mivo_integration_status_creators 仅用于 mivo 车道，应为对象`)
   for (const [context, login] of Object.entries(raw)) {
-    if (!context.endsWith(' (integration)') || typeof login !== 'string' || !login.trim()) throw new Error(`${name}.mivo_integration_status_creators.${context} 应为集成分支检查对应的非空 GitHub 账号`)
+    if (context !== MIVO_INTEGRATION_REVIEW_CHECK || typeof login !== 'string' || !login.trim()) throw new Error(`${name}.mivo_integration_status_creators.${context} 应为 review-pr (integration) 的非空 GitHub 账号`)
   }
   return new Map(Object.entries(raw))
 }

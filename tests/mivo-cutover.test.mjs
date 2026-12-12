@@ -62,7 +62,7 @@ test('#60 SC5 示例配置能通过校验且新老规则分开', () => {
   assert.equal(repos[NEW_REPO].mivoIntegration, true)
   assert.equal(repos[NEW_REPO].mivoIntegrationId, null)
   assert.equal(repos[NEW_REPO].mivoIntegrationMergeMethod, 'squash')
-  assert.equal(repos[NEW_REPO].mivoIntegrationStatusCreators.get('review-pr (integration)'), ACTIONS_BOT)
+  assert.equal(repos[NEW_REPO].statusCreators.get('review-pr (integration)'), ACTIONS_BOT)
   assert.equal(repos[NEW_REPO].mivoCiWorkflow, 'checks.yml')
   assert.equal(repos[NEW_REPO].statusCreators.get('mivo-policy'), ACTIONS_BOT)
   for (const [overrides, error] of [
@@ -84,14 +84,19 @@ test('#60 SC2-SC3、SC6 两仓同时接单、按各自检查和当前主分支 w
   assert.deepEqual(env.oldFake.writes().map((call) => [call.path, call.body.merge_method]), [[`/repos/${MIVO}/pulls/1/merge`, 'merge']])
   assert.deepEqual(env.newFake.writes().map((call) => [call.path, call.body.merge_method]), [[`/repos/${NEW_REPO}/pulls/1/merge`, 'squash']])
   assert.deepEqual(env.newFake.calls.filter((call) => call.path.includes('/actions/workflows/')).map(({ path, query }) => [path, query]), [
-    [`/repos/${NEW_REPO}/actions/workflows/ci.yml/runs`, { branch: 'integration/x', event: 'push', head_sha: MIVO_INT_SHA, per_page: '1' }],
+    [`/repos/${NEW_REPO}/actions/workflows/checks.yml/runs`, { branch: 'integration/x', event: 'push', head_sha: MIVO_INT_SHA, per_page: '1' }],
     [`/repos/${NEW_REPO}/actions/workflows/checks.yml/runs`, { branch: 'main', event: 'push', head_sha: MIVO_MAIN, per_page: '1' }],
   ])
   assert.ok(env.oldFake.calls.some((call) => call.path.endsWith('/ci.yml/runs') && call.query.branch === 'main' && call.query.head_sha === MIVO_MAIN && call.query.event === 'push'))
 })
 
-test('#76 新仓标明同步 main 的阶段 PR 用 merge commit，普通 main PR 仍用 squash', async () => {
+test('#76 新仓标明同步 main 的 PR 进入 integration/* 时用 merge commit，main 阶段 PR 仍用 squash', async () => {
   const env = await fixture()
+  env.next.prs[1].rest.base = { ref: MIVO_INT }
+  env.next.checks = env.next.checks.map((check) => check.name === 'review-pr' ? { ...check, name: 'review-pr (integration)' } : check)
+  env.next.branchChecks[MIVO_HEAD] = env.next.checks
+  env.next.statuses[MIVO_HEAD].push({ id: 61, context: 'review-pr (integration)', state: 'success', creator: { login: ACTIONS_BOT } })
+  env.next.integrationRules = [{ type: 'required_status_checks', parameters: { required_status_checks: CHECKS.map((context) => ({ context: context === 'review-pr' ? 'review-pr (integration)' : context, integration_id: null })) } }]
   const requestWithMarker = {
     schema: SCHEMA,
     session_id: 's1',
@@ -102,7 +107,7 @@ test('#76 新仓标明同步 main 的阶段 PR 用 merge commit，普通 main PR
   const accepted = await enqueueRequest({ ...env, request: requestWithMarker })
   assert.deepEqual(accepted.accepted, [`${NEW_REPO}#1`])
   await runTick(env)
-  assert.deepEqual(env.newFake.writes().map(({ body }) => body), [{ sha: MIVO_HEAD, merge_method: 'merge' }])
+  assert.deepEqual(env.newFake.writes().map(({ body }) => body), [{ sha: MIVO_HEAD, merge_method: 'merge' }], env.store.loadQueue().items[0]?.reason)
 })
 
 test('#76 新仓 integration/* 子 PR 按 integration-protect 检查且不要求非管理员批准', async () => {

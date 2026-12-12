@@ -72,7 +72,7 @@ export default {
       return verdict
     }
     const mainRed = (sha, ci) => withRedCause({ client, repo, toCheckVerdict: checkOtherAndCollect, workflow, budget: causeBudget, events: toMainRedEvents({ repo, laneState, sha, ci }) })
-    const watched = repoPolicy.mivoIntegration === false ? [] : await watchIntegrationBranches({ repo, client, laneState, toCheckVerdict: checkOtherAndCollect, openPrs, causeBudget })
+    const watched = repoPolicy.mivoIntegration === false ? [] : await watchIntegrationBranches({ repo, client, laneState, toCheckVerdict: checkOtherAndCollect, openPrs, causeBudget, workflow })
     const required = await toRequiredChecksVerdict({ client, repo, repoPolicy, branch: MAIN })
     if (!required.ok) {
       laneState.frozen = { reason: required.reason, at: new Date().toISOString() }
@@ -172,7 +172,7 @@ export default {
     }
     if (target.hold) return { reason: target.hold, ...(targetEvents.length ? { events: targetEvents } : {}) }
 
-    const actor = await toAutoIntakeActorVerdict(item, pr, facts, approvalRequired)
+    const actor = await toAutoIntakeActorVerdict(item, pr, facts, Boolean(item.autoIntakeLabel && !item.autoIntakeBypassHead && item.autoIntakeRequireCurrentHead))
     // 读不到标签操作者记在条目上，本轮最后和接单出错一起决定叫不叫醒伙伴（见 auto-intake.mjs settleAutoIntakeErrors）
     if (actor?.readFailed) item.autoIntakeReadError = actor.reason
     else delete item.autoIntakeReadError
@@ -190,7 +190,7 @@ export default {
       return fresh.reason
     } : null
 
-    const mergeMethod = item.syncMain && base === MAIN && repoPolicy.mivoIntegrationMergeMethod === 'squash' ? 'merge' : target.policy.mergeMethod
+    const mergeMethod = item.syncMain && base !== MAIN ? 'merge' : target.policy.mergeMethod
     const result = await writeMivo({ item, gql, head, base, baseSha: target.sha, mergeQueue, mergeMethod, laneState, facts, client, shadow, verifyApproval })
     return events.length ? { ...result, events: [...events, ...(result.events ?? [])] } : result
   },
@@ -235,8 +235,8 @@ async function toIntegrationTarget({ repo, branch, repoPolicy, laneState, client
     if (err instanceof GitHubError && err.status === 404) return { hold: `base_branch_missing: ${branch} 不存在` }
     throw err
   }
-  const latest = await readBranchCiRun({ client, repo, branch, sha, workflow: repoPolicy.mivoCiWorkflow })
-  const ciHold = toCiRunHold(latest)
+  const latest = repoPolicy.mivoIntegrationCiRequired ? await readBranchCiRun({ client, repo, branch, sha, workflow: repoPolicy.mivoCiWorkflow }) : null
+  const ciHold = repoPolicy.mivoIntegrationCiRequired ? toCiRunHold(latest) : null
   if (ciHold) return { hold: `base_ci_not_success: ${branch} ${sha.slice(0, 8)} ${ciHold}` }
   const verdict = await toCheckVerdict({ client, repo, sha, roundCache, budgetKey: 'other' })
   const notGreen = toNotGreenText(verdict)
@@ -399,12 +399,12 @@ async function readPrChangeBeforeWrite({ item, base, head, client, verifyApprova
     const verdict = await toMaintainerBypassVerdict({ facts, pr, repo: item.repo })
     if (!verdict.ok) changes.push(verdict.reason)
   }
+  if (item.autoIntakeLabel && !item.autoIntakeBypassHead && item.autoIntakeRequireCurrentHead && changes.length === 0) {
+    const actor = await toAutoIntakeActorVerdict(item, pr, facts, true)
+    if (actor && !actor.ok) changes.push(actor.reason)
+    if (actor?.readFailed) item.autoIntakeReadError = actor.reason
+  }
   if (verifyApproval && changes.length === 0) {
-    if (item.autoIntakeLabel && !item.autoIntakeBypassHead) {
-      const actor = await toAutoIntakeActorVerdict(item, pr, facts, true)
-      if (actor && !actor.ok) changes.push(actor.reason)
-      if (actor?.readFailed) item.autoIntakeReadError = actor.reason
-    }
     const reason = await verifyApproval(pr, facts)
     if (reason) changes.push(reason)
   }
