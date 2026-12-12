@@ -193,7 +193,7 @@ export async function watchIntegrationBranches({ repo, client, laneState, toChec
       if (state.redSha !== sha) {
         state.redSha = sha
         const red = { type: 'integration_ci_red', repo, branch, head: sha, reason: `${branch} ${sha.slice(0, 8)} ${ci.detail}（在用的 PR：${numbers.map((n) => `#${n}`).join('、')}）`, owners: toBranchOwners(prs, repo, branch) }
-        events.push(...await withRedCause({ client, repo, events: [red], toCheckVerdict, budget: causeBudget }))
+        events.push(...await withRedCause({ client, repo, events: [red], toCheckVerdict, workflow, budget: causeBudget }))
       }
     } else if (ci.state === 'green') {
       if (state.redSha) events.push({ type: 'integration_ci_recovered', repo, branch, head: sha, reason: `${branch} ${sha.slice(0, 8)}` })

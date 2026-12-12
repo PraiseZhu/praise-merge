@@ -192,7 +192,7 @@ async function intakeRepo({ repo, rule, requireCurrentHead, queue, clientFor, sh
       seenHeads: [...new Set([...(prev?.seenHeads ?? []), head])],
       autoIntakeLabel: rule.label,
       ...(requireCurrentHead ? { autoIntakeRequireCurrentHead: true } : {}),
-      ...(pr.base?.ref?.startsWith('integration/') && pr.head?.ref === 'main' ? { syncMain: true } : {}),
+      ...(pr.base?.ref?.startsWith('integration/') && (pr.head?.ref === 'main' || /^sync\/main(?:-|$)/.test(pr.head?.ref ?? '')) ? { syncMain: true } : {}),
       ...(bypass ? { autoIntakeBypassHead: head } : {}),
       autoIntakeLabelActors: [...rule.labelActors],
       ...(needsOrder ? { orderFromBody: true } : {}),

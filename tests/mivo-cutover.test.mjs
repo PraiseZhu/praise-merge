@@ -133,6 +133,21 @@ test('#76 新仓 integration/* 子 PR 按 integration-protect 检查且不要求
   assert.ok(env.newFake.calls.every(({ path }) => !path.includes('/collaborators/')))
 })
 
+test('#76 新仓 integration/* 没有分支头 push CI 时仍按 PR 检查合并', async () => {
+  const env = await fixture()
+  env.next.integration[MIVO_INT].runs = {}
+  env.next.branchChecks[MIVO_INT_SHA] = []
+  env.next.workflowRuns[MIVO_INT_SHA] = []
+  env.next.integrationRules = [{ type: 'required_status_checks', parameters: { required_status_checks: CHECKS.map((context) => ({ context: context === 'review-pr' ? 'review-pr (integration)' : context, integration_id: null })) } }]
+  env.next.checks = CHECKS.slice(0, 2).map((name, index) => ({ id: index + 20, name: name === 'review-pr' ? 'review-pr (integration)' : name, status: 'completed', conclusion: 'success', app: { id: 15368 }, head_sha: MIVO_HEAD }))
+  env.next.statuses[MIVO_HEAD] = [{ id: 50, context: 'mivo-policy', state: 'success', creator: { login: ACTIONS_BOT } }, { id: 61, context: 'review-pr (integration)', state: 'success', creator: { login: ACTIONS_BOT } }]
+  env.next.prs[2].rest.base = { ref: MIVO_INT }
+  const accepted = await request(env, [[NEW_REPO, 2]])
+  assert.deepEqual(accepted.accepted, [`${NEW_REPO}#2`])
+  await runTick(env)
+  assert.equal(env.store.loadQueue().items[0].status, 'merged', env.store.loadQueue().items[0].reason)
+})
+
 test('#60 SC2 旧仓缺自己的必需检查会冻结；新仓没有当前 main 的 push run 也不合', async () => {
   const env = await fixture()
   env.legacy.rules[0].parameters.required_status_checks.pop()

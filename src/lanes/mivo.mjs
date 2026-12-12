@@ -172,6 +172,7 @@ export default {
     }
     if (target.hold) return { reason: target.hold, ...(targetEvents.length ? { events: targetEvents } : {}) }
 
+    if (repoPolicy.mivoIntegrationCiRequired === false && item.autoIntakeLabel && !item.autoIntakeBypassHead) item.autoIntakeRequireCurrentHead = true
     const actor = await toAutoIntakeActorVerdict(item, pr, facts, Boolean(item.autoIntakeLabel && !item.autoIntakeBypassHead && item.autoIntakeRequireCurrentHead))
     // 读不到标签操作者记在条目上，本轮最后和接单出错一起决定叫不叫醒伙伴（见 auto-intake.mjs settleAutoIntakeErrors）
     if (actor?.readFailed) item.autoIntakeReadError = actor.reason
@@ -238,11 +239,11 @@ async function toIntegrationTarget({ repo, branch, repoPolicy, laneState, client
   const latest = repoPolicy.mivoIntegrationCiRequired ? await readBranchCiRun({ client, repo, branch, sha, workflow: repoPolicy.mivoCiWorkflow }) : null
   const ciHold = repoPolicy.mivoIntegrationCiRequired ? toCiRunHold(latest) : null
   if (ciHold) return { hold: `base_ci_not_success: ${branch} ${sha.slice(0, 8)} ${ciHold}` }
-  const verdict = await toCheckVerdict({ client, repo, sha, roundCache, budgetKey: 'other' })
-  const notGreen = toNotGreenText(verdict)
+  const verdict = repoPolicy.mivoIntegrationCiRequired ? await toCheckVerdict({ client, repo, sha, roundCache, budgetKey: 'other' }) : null
+  const notGreen = verdict ? toNotGreenText(verdict) : null
   if (notGreen) return { hold: `base_checks_not_green: ${branch} ${sha.slice(0, 8)} ${notGreen}`, events: verdict.events }
   laneState.checkedBaseShas = { ...laneState.checkedBaseShas, [branch]: sha }
-  return { policy, sha, events: verdict.events }
+  return { policy, sha, events: verdict?.events ?? [] }
 }
 
 // 从 Actions check run 的 details_url 提取同仓 workflow run 编号（形如 https://github.com/<owner>/<repo>/actions/runs/<run_id>/job/<job_id>）
