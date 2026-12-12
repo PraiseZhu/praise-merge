@@ -103,7 +103,7 @@ bin/praise-merge attest --repo PraiseZhu/project-keel --pr 12 --head <审查实�
 
 `xindong/mivo-canvas-plugin` 的 main 保留「只有名单里的人能更新」限制（`main-merge-allowlist` 与分支保护推送名单），不开合并队列：合并队列的机器人不在名单里，会被拒（2026-11-06 实测，xindong/mivo-canvas-plugin#1805、#1927）。所以门禁全过后，由 App 直接合并（App 在两份名单里）：
 
-- `PUT /pulls/{n}/merge`，squash，`sha` = 本轮检查的 head。
+- `PUT /pulls/{n}/merge`，main 默认 squash，`sha` = 本轮检查的 head。新仓集成分支子 PR 按条目的 `mivo_integration_merge_method` 合并；标明「同步 main」的阶段 PR 用 merge commit。
 - **能直接合就直接合，不碰 PR**（2026-11-07 起）：App 看到的 `mergeStateStatus` 是 `CLEAN`、门禁全过时直接合并，即使 PR 落后 main 也不先 `update-branch`。Mivo main 没开 strict，落后的 PR 照样是 `CLEAN`；先追 main 会让 37 项 CI 和审查机在新 head 上白跑一遍（Mivo #1853）。
 - 只有 GitHub 要求先同步（开了 strict 的分支，状态是 `BEHIND`）时，才 `update-branch`（带 `expected_head_sha`），等 CI 和审查机在新 head 上重新通过，下一轮再合。集成分支原来开着 strict，2026-11-12 用户定关掉（规则集 `integration-protect`）：每合一个，别的 PR 都要同步、重跑全部检查，5 个 PR 要排几个小时。现在落后的 PR 一般是 `CLEAN`，直接合；PR 之间的组合问题由合入后集成分支的 CI 发现。
 - 已知代价（用户已接受）：PR 和 main 新改动之间的冲突，要合并后 main CI 才能发现（Mivo #1551 那类组合问题）。兜底照旧：合并后 main CI 不成功，车道就暂停；合并提交的父提交对不上检查时的 main，就冻结。
@@ -135,7 +135,7 @@ bin/praise-merge attest --repo PraiseZhu/project-keel --pr 12 --head <审查实�
 ```
 
 - **只能写在 `lane: mivo` 的条目上**：写在个人仓条目或 `PraiseZhu/*` 通配条目上，加载配置时报错，错误信息带条目名。`authors` 只能是 Mivo 车道名单里的作者；`base` 写一个分支或数组，每项只能是 `main`、具体的 `integration/<名>` 或通配 `integration/*`（全部一层集成分支，2026-11-09 起，#42），写错或空数组加载时报错；`label_actors` 至少一项，这四项都必须写；`order_line_authors` 可选，只能是 `authors` 里的账号。
-新仓 `xindong/cindy-mivo-plugin` 只收 `main`，自动接单只收 `PraiseZhu` 的 PR（2026-12-08 用户定，同事以后再加），且只认新仓工作流的账号 `github-actions[bot]` 打的就绪标签。老仓的标签、作者及集成分支规则照旧。迁移配置见 [运维手册](docs/operations.md#迁到-mivo-新仓)。
+新仓 `xindong/cindy-mivo-plugin` 收 `main` 和一层 `integration/*`，自动接单只收 `PraiseZhu` 的 PR（2026-12-08 用户定，同事以后再加），且只认新仓工作流的账号 `github-actions[bot]` 打的就绪标签。老仓的标签、作者及集成分支规则照旧。迁移配置见 [运维手册](docs/operations.md#迁到-mivo-新仓)。
 
 - **受保护路径的维护者自动放行（#50、#70）**：只有配置为 Mivo 车道、作者 `PraiseZhu` 的 PR 可走这条例外。当前 head 上的 `review-pr`（集成分支为 `review-pr (integration)`）必须由 GitHub Actions App 15368 写入 `success`，head 必须对上，检查输出标题必须是 `受保护路径:作者为维护者,自动放行`，并带 `author-maintainer:praisezhu` 凭据；还要有 `praisebuild[bot]` 在同一 PR 发的明确自动放行说明（带同仓 `review-pr:product-gate kind=arch` 通知链接），或它创建的对应「维护者确认 · PR #」issue（`protected`、关联同一 PR、`review-pr:signoff-mode=notice`）。普通成功检查、人工待确认通知、其他账号复制的说明都不能替代标签。处理和写合并请求前按当前 head 重新核对放行证据（审查机放行本身不绑定接单时的旧提交，同步目标分支换 head 后仍按新 head 的放行检查重判；新 head 无有效放行检查、写前 head 改变、证据撤掉、读取失败或分页不全均不合）。必需检查、合并状态、讨论和依赖顺序要求照旧。
 

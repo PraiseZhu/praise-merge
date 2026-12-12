@@ -4,7 +4,7 @@
 //   schema: "praise-merge/request@1",
 //   session_id, session_title?, machine?, notify_session?（合入后伙伴通知的会话地址 <deviceId>::<会话 id>，引擎不读，伙伴按 docs/operations.md 用）,
 //   authorized_at: ISO 8601, authorization_text: 用户原话,
-//   prs: [{ repo: "owner/name", number, head_sha_at_auth, after?: ["owner/name#n"] }]
+//   prs: [{ repo: "owner/name", number, head_sha_at_auth, after?: ["owner/name#n"], sync_main?: boolean }]
 // }
 import { EXCLUDED_REPOS, selectRepoPolicy } from './policy.mjs'
 
@@ -34,7 +34,8 @@ export function toValidatedRequest(req, { policy, knownIds = new Set() }) {
     const after = (raw.after ?? []).map(String)
     const badRef = after.find((ref) => !PR_REF.test(ref))
     if (badRef) return { ok: false, reason: `after_ref_invalid: ${badRef}` }
-    const entry = { id, repo: raw.repo.toLowerCase(), number: raw.number, headShaAtAuth: raw.head_sha_at_auth, after: after.map((ref) => ref.toLowerCase()) }
+    if (raw.sync_main !== undefined && typeof raw.sync_main !== 'boolean') return { ok: false, reason: 'pr_entry_invalid: sync_main 应为布尔值' }
+    const entry = { id, repo: raw.repo.toLowerCase(), number: raw.number, headShaAtAuth: raw.head_sha_at_auth, after: after.map((ref) => ref.toLowerCase()), ...(raw.sync_main === true ? { syncMain: true } : {}) }
     if (EXCLUDED_REPOS.has(entry.repo)) rejected.push({ id, reason: 'repo_excluded' })
     else if (!selectRepoPolicy(policy, entry.repo)) rejected.push({ id, reason: 'repo_not_in_policy' })
     else prs.push(entry)
