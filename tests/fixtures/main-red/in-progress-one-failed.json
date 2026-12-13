@@ -1,0 +1,58 @@
+{
+  "run": {
+    "id": 48498875583,
+    "name": "Mivo checks",
+    "path": ".github/workflows/checks.yml",
+    "head_branch": "main",
+    "head_sha": "fdb209bc1234567890abcdef1234567890abcdef",
+    "event": "push",
+    "status": "in_progress",
+    "conclusion": null,
+    "run_attempt": 1,
+    "created_at": "2026-12-10T07:45:00Z",
+    "updated_at": "2026-12-10T07:48:12Z",
+    "html_url": "https://github.com/example-org/example-plugin/actions/runs/48498875583/attempts/1"
+  },
+  "jobs": [
+    {
+      "id": 900101,
+      "name": "install-and-lint",
+      "status": "completed",
+      "conclusion": "failure",
+      "started_at": "2026-12-10T07:45:18Z",
+      "completed_at": "2026-12-10T07:48:10Z"
+    },
+    {
+      "id": 900102,
+      "name": "secret-scan",
+      "status": "completed",
+      "conclusion": "success",
+      "started_at": "2026-12-10T07:45:19Z",
+      "completed_at": "2026-12-10T07:46:04Z"
+    },
+    {
+      "id": 900103,
+      "name": "unit-tests",
+      "status": "in_progress",
+      "conclusion": null,
+      "started_at": "2026-12-10T07:45:20Z",
+      "completed_at": null
+    },
+    {
+      "id": 900104,
+      "name": "build-bundle",
+      "status": "in_progress",
+      "conclusion": null,
+      "started_at": "2026-12-10T07:45:21Z",
+      "completed_at": null
+    },
+    {
+      "id": 900105,
+      "name": "mivo-verify",
+      "status": "queued",
+      "conclusion": null,
+      "started_at": null,
+      "completed_at": null
+    }
+  ]
+}

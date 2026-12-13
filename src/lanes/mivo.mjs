@@ -16,12 +16,12 @@
 import { createFacts, isCheckRunCompleted } from '../facts.mjs'
 import { toMaintainerBypassVerdict } from '../maintainer-bypass.mjs'
 import { MIVO_INTEGRATION_REVIEW_CHECK, toAuthorMismatch, toMivoBaseMismatch } from '../policy.mjs'
-import { AUTO_INTAKE_SESSION, toLabelActorVerdict, toLabelMissing } from '../auto-intake.mjs'
+import { AUTO_INTAKE_SESSION, hasLabel, toLabelActorVerdict, toLabelMissing } from '../auto-intake.mjs'
 import { toOrderLineHeadVerdict } from '../merge-order.mjs'
 import { toRequiredChecksVerdict } from '../mivo-required.mjs'
 import { toMivoApprovalVerdict } from '../mivo-approval.mjs'
 import { GitHubError } from '../github.mjs'
-import { CAUSE_ROUND_TIMEOUT_MS, classifyBranchCi, readBranchCiRun, toCiRunHold, toMainRedEvents, watchIntegrationBranches, withRedCause } from '../ci-watch.mjs'
+import { CAUSE_ROUND_TIMEOUT_MS, classifyBranchCi, readBranchCiRun, readRunAttemptJobs, toCiRunHold, toMainRedEvents, watchIntegrationBranches, watchMainNightly, withRedCause } from '../ci-watch.mjs'
 import { PAUSE_REMIND_MS, PAUSE_REMINDER_TYPE, lookupNotifySessions } from '../pause-notice.mjs'
 
 const PR_QUERY = 'query($owner:String!,$name:String!,$number:Int!,$branch:String!){repository(owner:$owner,name:$name){pullRequest(number:$number){id mergeStateStatus mergeQueueEntry{state}} mergeQueue(branch:$branch){id}}}'
@@ -57,7 +57,7 @@ export default {
   // 集成分支的这几项在处理到它的 PR 时按分支各查一次，见 toIntegrationTarget。
   // CI 红灯监视（#48）：先看在用的集成分支（main 暂停时也照看），main 真红时另发 main_ci_red；判定见 src/ci-watch.mjs
   // 红灯事件带上弄红它的 PR（#53）：main 的在这里补（withRedCause），集成分支的在 watchIntegrationBranches 里补
-  async beforeItems({ repo, laneState, client, now = Date.now(), repoPolicy, openPrs, pending = [], stateDir = null }) {
+  async beforeItems({ repo, laneState, client, now = Date.now(), repoPolicy, openPrs, pending = [], stateDir = null, buildNotify = null }) {
     delete laneState.checkedBaseShas
     const roundCache = createRoundLookupCache()
     roundLookups.set(laneState, roundCache)
@@ -72,14 +72,35 @@ export default {
       watchedEvents.push(...verdict.events)
       return verdict
     }
-    const mainRed = (sha, ci) => withRedCause({ client, repo, toCheckVerdict: checkOtherAndCollect, workflow, budget: causeBudget, events: toMainRedEvents({ repo, laneState, sha, ci }) })
+    const mainRed = (sha, ci) => withRedCause({ client, repo, toCheckVerdict: checkOtherAndCollect, workflow, budget: causeBudget, events: toMainRedEvents({ repo, laneState, sha, ci, workflow }), includeContext: true })
     const watched = repoPolicy.mivoIntegration === false ? [] : await watchIntegrationBranches({ repo, client, laneState, toCheckVerdict: checkOtherAndCollect, openPrs, causeBudget, workflow })
     const required = await toRequiredChecksVerdict({ client, repo, repoPolicy, branch: MAIN })
     if (!required.ok) {
       laneState.frozen = { reason: required.reason, at: new Date().toISOString() }
       return { stopLane: true, events: [...watched, ...watchedEvents, { type: 'lane_frozen', repo, reason: required.reason }] }
     }
-    const pause = (reason, red = [], extra = []) => {
+    const mainFixCfg = buildNotify?.mainFixLabel && buildNotify?.mainFixActors?.length
+      ? { label: buildNotify.mainFixLabel, actors: buildNotify.mainFixActors }
+      : null
+    const selectMainFixItems = async (mainSha) => {
+      if (!mainFixCfg || !mainSha || pending.length === 0) return []
+      const allowed = []
+      for (const item of pending) {
+        if ((item.base ?? MAIN) !== MAIN) continue
+        try {
+          const itemFacts = createFacts({ client, repo, number: item.number })
+          const pr = await itemFacts.pr()
+          if (!hasLabel(pr, mainFixCfg.label)) continue
+          const actor = await toLabelActorVerdict({ facts: itemFacts, label: mainFixCfg.label, actors: mainFixCfg.actors })
+          if (actor.ok) allowed.push(item)
+        } catch {
+          // 读不到 PR 或标签操作者按不满足放行处理，不阻断暂停
+        }
+      }
+      return allowed
+    }
+    const pause = async (reason, red = [], extra = [], { isMainRed = false, mainSha = null } = {}) => {
+      delete laneState.checkedMainSha
       const events = []
       // 升级前落盘的 lanes.json 只有 pauseReminded（发过暂停超时提醒）：先记进 pauseAlerted，下面换原因删掉 pauseReminded 时不丢
       if (laneState.pauseReminded) laneState.pauseAlerted = true
@@ -108,27 +129,59 @@ export default {
           ...(notifySessions.length ? { notifySessions } : {}),
         })
       }
-      return { stopLane: true, events: [...watched, ...watchedEvents, ...extra, ...events, ...red] }
+      const allEvents = [...watched, ...watchedEvents, ...extra, ...events, ...red]
+      if (isMainRed) {
+        const allowed = await selectMainFixItems(mainSha)
+        if (allowed.length > 0) {
+          roundCache.mainFixBypass = { sha: mainSha, label: mainFixCfg.label, actors: mainFixCfg.actors, itemIds: new Set(allowed.map((it) => it.id)) }
+          return { stopLane: false, onlyItems: allowed, events: allEvents }
+        }
+      }
+      return { stopLane: true, events: allEvents }
     }
     const mainSha = (await client.request('GET', `/repos/${repo}/branches/${MAIN}`)).commit.sha
     const latest = await readBranchCiRun({ client, repo, branch: MAIN, sha: mainSha, workflow })
     const ciHold = toCiRunHold(latest)
+    let jobs = null
+    let jobsReadError = null
+    const jobWatchEvents = []
+    if (latest?.id != null && (latest.status !== 'completed' || Boolean(ciHold) || latest.conclusion === 'failure')) {
+      try {
+        jobs = await readRunAttemptJobs({ client, repo, runId: latest.id, attempt: latest.run_attempt ?? 1 })
+      } catch (err) {
+        jobsReadError = `main 读取作业列表失败（${err.message}）`
+        jobWatchEvents.push({ type: 'ci_watch_failed', repo, branch: MAIN, reason: jobsReadError })
+      }
+    }
     const verdict = ciHold ? null : await checkMain({ client, repo, sha: mainSha })
-    const ci = classifyBranchCi(latest, verdict)
-    if (ciHold) return pause(`main_ci_not_success: ${mainSha.slice(0, 8)} ${ciHold}`, await mainRed(mainSha, ci))
+    const ci = classifyBranchCi(latest, verdict, jobs)
+    const nightlyEvents = buildNotify?.nightlyWorkflow
+      ? await watchMainNightly({ repo, client, laneState, workflow: buildNotify.nightlyWorkflow, causeBudget })
+      : []
+    if (ciHold) return await pause(`main_ci_not_success: ${mainSha.slice(0, 8)} ${ciHold}`, await mainRed(mainSha, ci), [...jobWatchEvents, ...nightlyEvents], { isMainRed: ci.state === 'red', mainSha })
     const notGreen = toNotGreenText(verdict)
-    if (notGreen) return pause(`main_checks_not_green: ${mainSha.slice(0, 8)} ${notGreen}`, await mainRed(mainSha, ci), verdict.events)
+    if (notGreen || ci.state === 'red' || jobsReadError) return await pause(`main_checks_not_green: ${mainSha.slice(0, 8)} ${notGreen ?? (ci.state === 'red' ? ci.detail : jobsReadError)}`, await mainRed(mainSha, ci), [...jobWatchEvents, ...nightlyEvents, ...verdict.events], { isMainRed: ci.state === 'red', mainSha })
     // 只有这次暂停期间发过群告警（main_ci_red 或 lane_pause_reminder）才标 alerted，避免正常合入跑绿 CI 刷屏
     const alerted = Boolean(laneState.pauseAlerted || laneState.pauseReminded || laneState.mainRedSha)
-    toMainRedEvents({ repo, laneState, sha: mainSha, ci })
+    toMainRedEvents({ repo, laneState, sha: mainSha, ci, workflow })
     // reason / since / alerted 是这次暂停的原因、开始时间和是否发过告警：巡检脚本据此决定要不要发群播报、并生成每次恢复各不相同的幂等键
-    const events = laneState.paused ? [{ type: 'lane_resumed', repo, reason: laneState.paused, ...(laneState.pausedSince ? { since: laneState.pausedSince } : {}), ...(alerted ? { alerted: true } : {}) }] : []
+    const events = laneState.paused
+      ? [{
+          type: 'lane_resumed',
+          repo,
+          head: mainSha,
+          reason: laneState.paused,
+          ...(laneState.pausedSince ? { since: laneState.pausedSince } : {}),
+          ...(alerted ? { alerted: true } : {}),
+          ...(latest?.id != null ? { runId: latest.id, runAttempt: latest.run_attempt ?? 1 } : {}),
+        }]
+      : []
     delete laneState.paused
     delete laneState.pausedSince
     delete laneState.pauseReminded
     delete laneState.pauseAlerted
     laneState.checkedMainSha = mainSha
-    return { events: [...watched, ...watchedEvents, ...verdict.events, ...events] }
+    return { events: [...watched, ...watchedEvents, ...jobWatchEvents, ...nightlyEvents, ...verdict.events, ...events] }
   },
 
   async process({ item, repoPolicy, laneState, client, clientFor, facts, shadow }) {
@@ -161,10 +214,19 @@ export default {
       return { status: 'dequeued', reason: '被移出合并队列且未合入（组合 CI 失败或被人移出），不自动重新入队', events: [{ type: 'dequeued', repo: item.repo, pr: item.number, head }] }
     }
 
-    // main 用 beforeItems 里 CI 已确认成功的那个提交，不再另读（另读可能是 CI 还没出结论的新提交）
+    // main 用 beforeItems 里 CI 已确认成功的那个提交，不再另读（另读可能是 CI 还没出结论的新提交）；
+    // main 红暂停且本轮放行 main-fix 时，再核验标签与操作者并用本轮的 mainSha，其余门禁照旧
     const roundCache = getRoundLookupCache(laneState)
+    const mainFixBypass = roundCache.mainFixBypass ?? null
+    if (mainFixBypass) {
+      if (base !== MAIN || !mainFixBypass.itemIds.has(item.id) || !hasLabel(pr, mainFixBypass.label)) {
+        return { reason: `main_red_paused: 期望标签 ${mainFixBypass.label}` }
+      }
+      const fixActor = await toLabelActorVerdict({ facts, label: mainFixBypass.label, actors: mainFixBypass.actors })
+      if (!fixActor.ok) return { reason: `main_fix_${fixActor.reason}` }
+    }
     const target = base === MAIN
-      ? { policy: repoPolicy, sha: laneState.checkedMainSha }
+      ? { policy: repoPolicy, sha: mainFixBypass ? mainFixBypass.sha : laneState.checkedMainSha }
       : await toIntegrationTarget({ repo: item.repo, branch: base, repoPolicy, laneState, client, roundCache })
     const targetEvents = target.events ?? []
     if (target.frozen) {
@@ -193,17 +255,17 @@ export default {
     } : null
 
     const mergeMethod = item.syncMain && base !== MAIN ? 'merge' : target.policy.mergeMethod
-    const result = await writeMivo({ item, repoPolicy, gql, head, base, baseSha: target.sha, mergeQueue, mergeMethod, laneState, facts, client, clientFor, shadow, verifyApproval })
+    const result = await writeMivo({ item, repoPolicy, gql, head, base, baseSha: target.sha, mergeQueue, mergeMethod, laneState, facts, client, clientFor, shadow, verifyApproval, mainFixBypass })
     return events.length ? { ...result, events: [...events, ...(result.events ?? [])] } : result
   },
 }
 
 // helpers
 
-async function writeMivo({ item, repoPolicy, gql, head, base, baseSha, mergeQueue, mergeMethod, laneState, facts, client, clientFor, shadow, verifyApproval }) {
-  const recheck = () => readPrChangeBeforeWrite({ item, repoPolicy, base, head, client, clientFor, verifyApproval })
+async function writeMivo({ item, repoPolicy, gql, head, base, baseSha, mergeQueue, mergeMethod, laneState, facts, client, clientFor, shadow, verifyApproval, mainFixBypass }) {
+  const recheck = () => readPrChangeBeforeWrite({ item, repoPolicy, base, head, client, clientFor, verifyApproval, mainFixBypass })
   if (mergeQueue) {
-    const changed = item.autoIntakeBypassHead || (item.orderFromBody && repoPolicy.autoIntake?.orderLineHead) || verifyApproval ? await recheck() : null
+    const changed = item.autoIntakeBypassHead || (item.orderFromBody && repoPolicy.autoIntake?.orderLineHead) || verifyApproval || mainFixBypass ? await recheck() : null
     return changed ? { reason: changed } : toEnqueue({ item, gql, head, client, shadow })
   }
   if (!baseSha) return { stopLane: true, reason: 'main_not_checked: 本轮没有确认 main 的 CI，跳过' }
@@ -275,7 +337,7 @@ function extractWorkflowRunId(detailsUrl, repo) {
 // failed 已结束且不算绿的检查、失败的 commit status；unfinished 还在跑的；unknown 来源未知的、合并状态说不清的；
 // readError 读取失败或读不全；empty 一个算数的 check run 都没有；events 只进日志的事件（如 check_suite_resolved）
 async function toCheckVerdict({ client, repo, sha, roundCache = createRoundLookupCache(), budgetKey = 'other' }) {
-  const verdict = { failed: [], unfinished: [], unknown: [], readError: null, empty: false, events: [] }
+  const verdict = { failed: [], unfinished: [], unknown: [], greenNames: new Set(), readError: null, empty: false, events: [] }
   let checkRuns
   let workflowRuns
   let combined
@@ -344,6 +406,7 @@ async function toCheckVerdict({ client, repo, sha, roundCache = createRoundLooku
   for (const run of latest.values()) {
     if (!isCheckRunCompleted(run)) verdict.unfinished.push(`${run.name}=${run.status}`)
     else if (!GREEN_CONCLUSIONS.has(run.conclusion)) verdict.failed.push(`${run.name}=${run.conclusion}`)
+    else verdict.greenNames.add(run.name)
   }
   if ((combined.total_count ?? 0) > 0 && combined.state !== 'success') {
     const bad = (combined.statuses ?? []).filter((st) => st.state !== 'success')
@@ -385,7 +448,7 @@ async function readAllPages(client, path, field) {
 // 写请求之前不走 facts 缓存重读 PR：从快照到写之间（要读规则、分支头、CI、检查），PR 可能被改到别的分支或换了 head，
 // 而合并接口只锁 head（sha）、update-branch 只锁 expected_head_sha，都锁不住目标分支。影子模式也先复核，判断和真合并一致。
 // 重读到写请求之间仍有极短窗口，GitHub 没有锁 base 的参数，关不死。
-async function readPrChangeBeforeWrite({ item, repoPolicy, base, head, client, clientFor, verifyApproval }) {
+async function readPrChangeBeforeWrite({ item, repoPolicy, base, head, client, clientFor, verifyApproval, mainFixBypass }) {
   const pr = await client.request('GET', `/repos/${item.repo}/pulls/${item.number}`)
   const changes = []
   if (pr.state !== 'open') changes.push(`state 期望 open，实际 ${pr.state}`)
@@ -397,6 +460,13 @@ async function readPrChangeBeforeWrite({ item, repoPolicy, base, head, client, c
   const labelMissing = toLabelMissing(item, pr)
   if (labelMissing) changes.push(labelMissing)
   const facts = createFacts({ client, repo: item.repo, number: item.number })
+  if (mainFixBypass && changes.length === 0) {
+    if (!hasLabel(pr, mainFixBypass.label)) changes.push(`main_fix_label_missing: 期望标签 ${mainFixBypass.label}，PR 上没有`)
+    else {
+      const fixActor = await toLabelActorVerdict({ facts, label: mainFixBypass.label, actors: mainFixBypass.actors })
+      if (!fixActor.ok) changes.push(`main_fix_${fixActor.reason}`)
+    }
+  }
   if (item.autoIntakeBypassHead && changes.length === 0) {
     const verdict = await toMaintainerBypassVerdict({ facts, pr, repo: item.repo })
     if (!verdict.ok) changes.push(verdict.reason)

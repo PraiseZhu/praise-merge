@@ -138,6 +138,26 @@ export function createFakeMivo(world, { repo = MIVO, workflow = 'ci.yml' } = {})
       const run = runs[searchParams.get('head_sha')]
       return json(200, { workflow_runs: run ? [run] : [] })
     }
+    let m
+    if ((m = rest.match(/^\/actions\/workflows\/([^/]+)\/runs$/)) && method === 'GET') {
+      const wf = decodeURIComponent(m[1])
+      const runs = world.nightlyRuns?.[wf]
+      if (runs) return json(200, { workflow_runs: runs })
+      return json(200, { workflow_runs: [] })
+    }
+    if ((m = rest.match(/^\/actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs$/)) && method === 'GET') {
+      const key = `${m[1]}:${m[2]}`
+      if (world.runAttemptJobsFail?.[key]) return json(world.runAttemptJobsFail[key], { message: 'fake: jobs 读失败' })
+      const all = world.runAttemptJobs?.[key] ?? []
+      const perPage = Math.min(Number(searchParams.get('per_page') ?? 30), 100)
+      const page = Number(searchParams.get('page') ?? 1)
+      return json(200, { total_count: all.length, jobs: all.slice((page - 1) * perPage, page * perPage) })
+    }
+    if ((m = rest.match(/^\/actions\/runs\/(\d+)\/attempts\/(\d+)$/)) && method === 'GET') {
+      const key = `${m[1]}:${m[2]}`
+      const run = world.runAttempts?.[key]
+      return run ? json(200, run) : json(404, { message: 'Run attempt not found' })
+    }
     // 按提交列 workflow run：和 GitHub 一样分页（per_page 最多 100），带 total_count
     if (rest === '/actions/runs') {
       const sha = searchParams.get('head_sha')
@@ -147,7 +167,6 @@ export function createFakeMivo(world, { repo = MIVO, workflow = 'ci.yml' } = {})
       const page = Number(searchParams.get('page') ?? 1)
       return json(200, { total_count: all.length, workflow_runs: page > world.workflowRunPageLimit ? [] : all.slice((page - 1) * perPage, page * perPage) })
     }
-    let m
     if ((m = rest.match(/^\/rules\/branches\/(integration%2F.+)$/))) return json(200, world.integrationRules)
     if ((m = rest.match(/^\/branches\/(integration%2F.+)$/))) {
       const branch = world.integration[decodeURIComponent(m[1])]
@@ -241,11 +260,11 @@ export function createFakeMivo(world, { repo = MIVO, workflow = 'ci.yml' } = {})
 }
 
 // autoIntake：policy 条目上的 auto_intake（不传就没有）
-export async function makeMivoEnv({ world = makeMivoWorld(), shadow = false, autoIntake } = {}) {
+export async function makeMivoEnv({ world = makeMivoWorld(), shadow = false, autoIntake, buildNotify = null } = {}) {
   const fake = createFakeMivo(world)
   const client = createClient({ getToken: async () => 'test-installation-token', fetchImpl: fake.fetchImpl, shadow })
   const policy = toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, checks_integration_id: 15368, ...(autoIntake ? { auto_intake: autoIntake } : {}) } } })
-  return { world, fake, client, clientFor: () => client, store: createStore(makeTempDir()), policy, gates: await loadGates(), lanes: await loadLanes(), shadow }
+  return { world, fake, client, clientFor: () => client, store: createStore(makeTempDir()), policy, gates: await loadGates(), lanes: await loadLanes(), shadow, buildNotify }
 }
 
 export function seedMivoItem(store, number = 1, overrides = {}) {

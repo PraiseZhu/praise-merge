@@ -15,15 +15,15 @@ import { attest } from './attest.mjs'
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
 
-export function createClientFactory(app, { fetchImpl = fetch, now = () => Date.now() } = {}) {
+export function createClientFactory(app, { fetchImpl = fetch, now = () => Date.now(), baseUrl, shadow = app.shadow } = {}) {
   const clients = new Map()
   return (repo) => {
     const owner = repo.split('/')[0].toLowerCase()
     const installationId = app.installations[owner]
     if (!installationId) throw new Error(`app.json 里没有 ${owner} 的安装 ID`)
     if (!clients.has(owner)) {
-      const getToken = createTokenProvider({ appId: app.appId, installationId, keyPath: app.keyPath, fetchImpl, now })
-      clients.set(owner, createClient({ getToken, fetchImpl, shadow: app.shadow }))
+      const getToken = createTokenProvider({ appId: app.appId, installationId, keyPath: app.keyPath, fetchImpl, now, ...(baseUrl ? { baseUrl } : {}) })
+      clients.set(owner, createClient({ getToken, fetchImpl, shadow, ...(baseUrl ? { baseUrl } : {}) }))
     }
     return clients.get(owner)
   }
@@ -73,7 +73,7 @@ export async function main(argv, { env = process.env, fetchImpl = fetch, now = D
     return result.ok ? 0 : 2
   }
   if (command === 'tick') {
-    const result = await runTick({ store, policy, gates: await loadGates(), lanes: await loadLanes(), clientFor, shadow: app.shadow, now: now() })
+    const result = await runTick({ store, policy, gates: await loadGates(), lanes: await loadLanes(), clientFor, shadow: app.shadow, now: now(), buildNotify: app.buildNotify })
     print({ shadow: app.shadow, ...result })
     return 0
   }

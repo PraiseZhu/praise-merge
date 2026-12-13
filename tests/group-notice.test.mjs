@@ -95,11 +95,13 @@ test('红灯送达判定按事件逐条回调：两个仓的 main 一成一败�
 
 // 正文、@、幂等键
 
-test('群播报：main 变红正文和飞书只差最后一行；@ 弄红它的 PR 作者，对不上的账号记进 missed，机器人账号跳过；幂等键合规且稳定', () => {
+test('群播报：main 变红正文首行请大家先别手动合并 PR 并接飞书原因、末尾换群通报；@ 弄红它的 PR 作者，对不上的账号记进 missed，机器人账号跳过；幂等键合规且稳定', () => {
   const b = toGroupBroadcast(MAIN_RED, cfg)
   const feishuLines = toCiRedText(MAIN_RED).split('\n')
-  assert.deepEqual(b.text.split('\n').slice(0, -1), feishuLines.slice(0, -1))
-  assert.equal(b.text.split('\n').at(-1), '（合并伙伴自动通报）')
+  const groupLines = b.text.split('\n')
+  assert.equal(groupLines[0], 'main 的检查红了，合并伙伴已暂停自动合并。请大家先别手动合并 PR，原因稍后在这条下面补上，转绿后会再通知。')
+  assert.deepEqual(groupLines.slice(1, -1), feishuLines.slice(0, -1))
+  assert.equal(groupLines.at(-1), '（合并伙伴自动通报）')
   assert.equal(feishuLines.at(-1), '（合并伙伴自动通知，在这里回复没人收得到）', '飞书那条保持原样')
   assert.equal(b.groupId, GROUP)
   assert.deepEqual(b.mentionActorIds, [ALICE_ID])

@@ -9,6 +9,7 @@ import { PAUSE_REMINDER_TYPE } from './pause-notice.mjs'
 
 export const MAIN_RED_TYPE = 'main_ci_red'
 export const RESUMED_TYPE = 'lane_resumed'
+export const MAIN_RED_GROUP_LEAD = 'main 的检查红了，合并伙伴已暂停自动合并。请大家先别手动合并 PR，原因稍后在这条下面补上，转绿后会再通知。'
 const GROUP_FOOTER = '（合并伙伴自动通报）'
 const PAUSE_GROUP_FOOTER = '（同一原因暂停超过 30 分钟仅提醒一次；合并伙伴自动通报）'
 const KEY_MAX = 160
@@ -43,7 +44,13 @@ function toMentions(ev, mentions) {
 export function toGroupBroadcast(ev, cfg) {
   const base = { groupId: cfg.groupId, mentionActorIds: [], missed: [] }
   if (ev.type === MAIN_RED_TYPE) {
-    return { ...base, ...toMentions(ev, cfg.mentions), kind: 'main_ci_red', idempotencyKey: toIdempotencyKey('main-red', ev.repo, String(ev.head ?? '').slice(0, 12)), text: toCiRedText(ev, { footer: GROUP_FOOTER }) }
+    return {
+      ...base,
+      ...toMentions(ev, cfg.mentions),
+      kind: 'main_ci_red',
+      idempotencyKey: toIdempotencyKey('main-red', ev.repo, String(ev.head ?? '').slice(0, 12)),
+      text: `${MAIN_RED_GROUP_LEAD}\n${toCiRedText(ev, { footer: GROUP_FOOTER })}`,
+    }
   }
   if (ev.type === PAUSE_REMINDER_TYPE) {
     return { ...base, kind: 'pause_reminder', idempotencyKey: toIdempotencyKey('pause', ev.repo, ev.since ?? ''), text: toPauseReminderText(ev, { footer: PAUSE_GROUP_FOOTER }) }

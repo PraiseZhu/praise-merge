@@ -14,5 +14,11 @@
     "group_id": "00000000-0000-0000-0000-000000000000",
     "name": "Mivo插件开发",
     "mentions": { "<GitHub 账号>": "00000000-0000-0000-0000-000000000000" }
+  },
+  "build_notify": {
+    "session": "<BUILD 会话地址，只写在部署机的 config/app.json，不进仓库>",
+    "nightly_workflow": "plugin-nightly.yml",
+    "main_fix_label": "main-fix",
+    "main_fix_actors": ["praisebuild[bot]"]
   }
 }
