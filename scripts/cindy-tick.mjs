@@ -227,9 +227,11 @@ function writePending(stateDir, { lines, feishuSent }) {
 const needsPartner = (ev) => ev.type === PAUSE_REMINDER_TYPE && ev.notifySessions?.length > 0
 
 // BUILD 通知（#80）：main_ci_red、main_nightly_red 和带 alerted 的 main 转绿事件直接叫醒配置里的 BUILD 会话，
-// 与叫醒伙伴是两次独立调用，一边失败不影响另一边；同一「运行号 + 尝试号」只发一次。
+// 与叫醒伙伴是两次独立调用，一边失败不影响另一边；同一「运行号 + 尝试号」只发一次；叫醒失败的事件落盘到 pending-build-notify.json 下轮重试。
 const BUILD_SENT_FILE = 'build-notify-sent.json'
 const BUILD_SENT_LIMIT = 200
+const BUILD_PENDING_FILE = 'pending-build-notify.json'
+const BUILD_PENDING_LIMIT = 50
 
 export const isBuildNotifyEvent = (ev) => ev?.type === MAIN_RED_TYPE || ev?.type === NIGHTLY_RED_TYPE || isMainResume(ev)
 
@@ -284,15 +286,41 @@ function writeBuildSent(stateDir, keys) {
   renameSync(tmp, file)
 }
 
+function readBuildPending(stateDir) {
+  const file = join(stateDir, BUILD_PENDING_FILE)
+  if (!existsSync(file)) return []
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    return Array.isArray(parsed) ? parsed.filter((ev) => ev && typeof ev === 'object' && isBuildNotifyEvent(ev)) : []
+  } catch {
+    return []
+  }
+}
+
+function writeBuildPending(stateDir, events) {
+  const file = join(stateDir, BUILD_PENDING_FILE)
+  if (!events.length) {
+    if (existsSync(file)) unlinkSync(file)
+    return
+  }
+  const trimmed = events.slice(-BUILD_PENDING_LIMIT)
+  const tmp = `${file}.tmp-${process.pid}`
+  writeFileSync(tmp, `${JSON.stringify(trimmed, null, 2)}\n`)
+  renameSync(tmp, file)
+}
+
 async function dispatchBuildNotifications({ channel, stateDir, buildSession, events }) {
   if (!buildSession || !events.length) return { notified: 0, errors: [] }
   const sentList = readBuildSent(stateDir)
   const sent = new Set(sentList)
+  const seenInRound = new Set()
+  const failed = []
   let notified = 0
   const errors = []
   for (const ev of events) {
     const key = toBuildDedupKey(ev)
-    if (sent.has(key)) continue
+    if (sent.has(key) || seenInRound.has(key)) continue
+    seenInRound.add(key)
     try {
       const receipt = await channel.call('sessions.dispatch', { target_session_id: buildSession, message: toBuildNotifyMessage(ev) })
       if (receipt?.target_session_id !== buildSession) throw new Error('sessions.dispatch 返回无效回执')
@@ -301,10 +329,12 @@ async function dispatchBuildNotifications({ channel, stateDir, buildSession, eve
       writeBuildSent(stateDir, sentList)
       notified += 1
     } catch (err) {
+      failed.push(ev)
       errors.push(err.message)
       process.stderr.write(`cindy-tick: build_notify dispatch failed: ${err.message}\n`)
     }
   }
+  writeBuildPending(stateDir, failed)
   return { notified, errors }
 }
 
@@ -434,7 +464,8 @@ async function main() {
     // 2026-12-10 起：配了 cindy_group 时，main 变红、暂停超时、发过告警的 main 恢复发 Cindy 群（由伙伴发，这里只生成群播报）；集成分支变红照旧发飞书。
     // 群配置读不到或格式错时，变红和暂停超时仍按飞书处理，并在给伙伴的消息里写一行原因，不静默吞掉通知
     const resumed = parsed.filter(isMainResume)
-    const buildEvents = (round.result?.events ?? []).filter(isBuildNotifyEvent)
+    const pendingBuild = readBuildPending(stateDir)
+    const buildEvents = [...pendingBuild, ...(round.result?.events ?? []).filter(isBuildNotifyEvent)]
     const app = red.some((ev) => ev.type === MAIN_RED_TYPE) || pauseReminders.length || resumed.length || buildEvents.length ? readAppConfig(env) : null
     const buildResult = await dispatchBuildNotifications({ channel, stateDir, buildSession: app?.buildNotify?.session ?? null, events: buildEvents })
     if (buildResult.notified) summary.buildNotified = buildResult.notified

@@ -158,7 +158,7 @@ export default {
       : []
     if (ciHold) return await pause(`main_ci_not_success: ${mainSha.slice(0, 8)} ${ciHold}`, await mainRed(mainSha, ci), [...jobWatchEvents, ...nightlyEvents], { isMainRed: ci.state === 'red', mainSha })
     const notGreen = toNotGreenText(verdict)
-    if (notGreen) return await pause(`main_checks_not_green: ${mainSha.slice(0, 8)} ${notGreen}`, await mainRed(mainSha, ci), [...jobWatchEvents, ...nightlyEvents, ...verdict.events], { isMainRed: ci.state === 'red', mainSha })
+    if (notGreen || ci.state === 'red') return await pause(`main_checks_not_green: ${mainSha.slice(0, 8)} ${notGreen ?? ci.detail}`, await mainRed(mainSha, ci), [...jobWatchEvents, ...nightlyEvents, ...verdict.events], { isMainRed: ci.state === 'red', mainSha })
     // 只有这次暂停期间发过群告警（main_ci_red 或 lane_pause_reminder）才标 alerted，避免正常合入跑绿 CI 刷屏
     const alerted = Boolean(laneState.pauseAlerted || laneState.pauseReminded || laneState.mainRedSha)
     toMainRedEvents({ repo, laneState, sha: mainSha, ci, workflow })
@@ -335,7 +335,7 @@ function extractWorkflowRunId(detailsUrl, repo) {
 // failed 已结束且不算绿的检查、失败的 commit status；unfinished 还在跑的；unknown 来源未知的、合并状态说不清的；
 // readError 读取失败或读不全；empty 一个算数的 check run 都没有；events 只进日志的事件（如 check_suite_resolved）
 async function toCheckVerdict({ client, repo, sha, roundCache = createRoundLookupCache(), budgetKey = 'other' }) {
-  const verdict = { failed: [], unfinished: [], unknown: [], readError: null, empty: false, events: [] }
+  const verdict = { failed: [], unfinished: [], unknown: [], greenNames: new Set(), readError: null, empty: false, events: [] }
   let checkRuns
   let workflowRuns
   let combined
@@ -404,6 +404,7 @@ async function toCheckVerdict({ client, repo, sha, roundCache = createRoundLooku
   for (const run of latest.values()) {
     if (!isCheckRunCompleted(run)) verdict.unfinished.push(`${run.name}=${run.status}`)
     else if (!GREEN_CONCLUSIONS.has(run.conclusion)) verdict.failed.push(`${run.name}=${run.conclusion}`)
+    else verdict.greenNames.add(run.name)
   }
   if ((combined.total_count ?? 0) > 0 && combined.state !== 'success') {
     const bad = (combined.statuses ?? []).filter((st) => st.state !== 'success')

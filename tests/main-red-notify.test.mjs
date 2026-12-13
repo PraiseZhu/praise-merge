@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
 import { createInterface } from 'node:readline'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { classifyBranchCi, readLatestNightlyRun } from '../src/ci-watch.mjs'
@@ -210,6 +210,34 @@ test('#80 SC1 Mivo 车道：用仿 12-10 夹具 in_progress + 1 个失败作业�
   const rNoFail = await runTick({ ...envNoFail, now: Date.now() })
   assert.equal(ofType(rNoFail.events, 'lane_paused').length, 1)
   assert.deepEqual(ofType(rNoFail.events, 'main_ci_red'), [])
+
+  // 回归 P1-1：completed/failure 的运行里存在未在 branchChecks 出现的失败作业 -> 仍判红、暂停、不合并，且第二轮不重报
+  const worldUncovered = makeMivoWorld({ mergeQueue: null, mainSha: head })
+  worldUncovered.mainRuns[head] = { ...ONE_FAILED.run, status: 'completed', conclusion: 'failure' }
+  worldUncovered.runAttemptJobs = { '48498875583:1': [{ id: 99, name: 'non-required-failing-job', status: 'completed', conclusion: 'failure' }] }
+  worldUncovered.branchChecks[head] = greenBranchChecks()
+  worldUncovered.workflowRuns[head] = [pushWorkflowRun()]
+  const envUncovered = await makeMivoEnv({ world: worldUncovered })
+  seedMivoItem(envUncovered.store, 1)
+  const rUncov1 = await runTick({ ...envUncovered, now: Date.now() })
+  assert.equal(merges(envUncovered).length, 0, '未覆盖的失败作业绝不能放行合并')
+  assert.equal(ofType(rUncov1.events, 'lane_paused').length, 1)
+  assert.deepEqual(ofType(rUncov1.events, 'main_ci_red').map((e) => e.failedJobs), [['non-required-failing-job']])
+  const rUncov2 = await runTick({ ...envUncovered, now: Date.now() + 60_000 })
+  assert.equal(merges(envUncovered).length, 0)
+  assert.deepEqual(ofType(rUncov2.events, 'main_ci_red'), [], '同一提交同一尝试不重复产出')
+
+  // 兼容 #57：completed/failure 运行的失败作业若已被同提交更新的绿色 check run 覆盖（重跑通过）-> 照常放行合并
+  const worldSuperseded = makeMivoWorld({ mergeQueue: null, mainSha: head })
+  worldSuperseded.mainRuns[head] = { ...ONE_FAILED.run, status: 'completed', conclusion: 'failure' }
+  worldSuperseded.runAttemptJobs = { '48498875583:1': [{ id: 901, name: 'Analyze (python)', status: 'completed', conclusion: 'failure' }] }
+  worldSuperseded.branchChecks[head] = greenBranchChecks()
+  worldSuperseded.workflowRuns[head] = [pushWorkflowRun()]
+  const envSuperseded = await makeMivoEnv({ world: worldSuperseded })
+  seedMivoItem(envSuperseded.store, 1)
+  const rSup = await runTick({ ...envSuperseded, now: Date.now() })
+  assert.equal(merges(envSuperseded).length, 1)
+  assert.deepEqual(ofType(rSup.events, 'main_ci_red'), [])
 })
 
 // SC2：叫醒 BUILD（main 变红 / 转绿 / 去重 / 没配不报错 / 抛错不影响伙伴）
@@ -283,13 +311,25 @@ test('#80 SC2 cindy-tick：main_ci_red 与带 alerted 的 lane_resumed 按约定
   assert.equal(res4.dispatches.filter((d) => d.target_session_id === BUILD_SESSION).length, 0)
   assert.equal(res4.dispatches.filter((d) => d.target_session_id === PARTNER_SESSION).length, 1)
 
-  // 5) BUILD dispatch 抛错：伙伴照常被叫醒，退出码仍为 0
-  const res5 = await runCindyTick({ events: [redEv], configDir, failTarget: BUILD_SESSION })
+  // 5) BUILD dispatch 抛错：伙伴照常被叫醒，退出码仍为 0；失败事件落盘到 pending-build-notify.json，下一轮空事件时重试送达且之后去重不重发
+  const retryStateDir = makeTempDir()
+  const res5 = await runCindyTick({ events: [redEv], stateDir: retryStateDir, configDir, failTarget: BUILD_SESSION })
   assert.equal(res5.code, 0)
   assert.equal(res5.dispatches.filter((d) => d.target_session_id === BUILD_SESSION).length, 1)
   assert.equal(res5.dispatches.filter((d) => d.target_session_id === PARTNER_SESSION).length, 1)
   assert.equal(res5.complete.dispatched, true)
   assert.ok(res5.complete.buildNotifyErrors?.length === 1)
+  assert.equal(existsSync(join(retryStateDir, 'pending-build-notify.json')), true)
+
+  const res5Retry = await runCindyTick({ events: [], stateDir: retryStateDir, configDir })
+  assert.equal(res5Retry.code, 0)
+  assert.equal(res5Retry.dispatches.filter((d) => d.target_session_id === BUILD_SESSION).length, 1, '下轮自动补发给 BUILD')
+  assert.equal(res5Retry.dispatches.filter((d) => d.target_session_id === PARTNER_SESSION).length, 0, '不重发伙伴')
+  assert.equal(existsSync(join(retryStateDir, 'pending-build-notify.json')), false, '送达后清掉待重发文件')
+
+  const res5Dedup = await runCindyTick({ events: [redEv], stateDir: retryStateDir, configDir })
+  assert.equal(res5Dedup.code, 0)
+  assert.equal(res5Dedup.dispatches.filter((d) => d.target_session_id === BUILD_SESSION).length, 0, '送达后同一运行号+尝试号不再重发')
 })
 
 // SC3：nightly 变红只通知 BUILD，不暂停车道

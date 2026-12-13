@@ -106,6 +106,15 @@ export function classifyBranchCi(run, verdict, jobs = null) {
     const fallbackJobs = failed.length ? failed : (run.id != null ? [...new Set(failures.map((f) => f.replace(/=[^=]+$/, '')))].sort() : [])
     return { state: 'red', detail: toList([...failures].sort()), ...toRunMeta(run, fallbackJobs) }
   }
+  // #80：运行已结束且整体失败，且该次尝试的作业列表里有未被后续绿色 check run 覆盖（#57 重跑）的失败作业时，仍判红，不放行合并
+  if (run.conclusion === 'failure' && Array.isArray(jobs)) {
+    const greenNames = verdict.greenNames instanceof Set ? verdict.greenNames : new Set()
+    const uncovered = extractFailedJobNames(jobs).filter((name) => !greenNames.has(name))
+    if (uncovered.length) {
+      const details = uncovered.map((name) => `${name}=${jobs.find((j) => j.name === name && FAILED_JOB_CONCLUSIONS.has(j.conclusion)).conclusion}`)
+      return { state: 'red', detail: toList(details), ...toRunMeta(run, uncovered) }
+    }
+  }
   if (verdict.unfinished.length || verdict.unknown.length || verdict.empty) return { state: 'pending' }
   return { state: 'green' }
 }
