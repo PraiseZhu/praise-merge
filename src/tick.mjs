@@ -6,7 +6,7 @@ import { createFacts } from './facts.mjs'
 import { intakeAutoPrs, settleAutoIntakeErrors } from './auto-intake.mjs'
 import { toBodyOrderVerdict } from './merge-order.mjs'
 
-export async function runTick({ store, policy, gates, lanes, clientFor, shadow, now = Date.now() }) {
+export async function runTick({ store, policy, gates, lanes, clientFor, shadow, now = Date.now(), buildNotify = null }) {
   if (store.isDisabled()) {
     store.appendLog({ type: 'disabled' }, now)
     return { disabled: true, events: [] }
@@ -55,13 +55,15 @@ export async function runTick({ store, policy, gates, lanes, clientFor, shadow, 
       }
       const client = clientFor(repo)
 
+      let activeItems = pending
       if (lane.beforeItems) {
-        const pre = await lane.beforeItems({ repo, laneState, client, now, repoPolicy, openPrs: intake.openPrs?.[repo], pending, stateDir: store.dir })
+        const pre = await lane.beforeItems({ repo, laneState, client, now, repoPolicy, openPrs: intake.openPrs?.[repo], pending, stateDir: store.dir, buildNotify })
         emit(pre.events)
         if (pre.stopLane || laneState.frozen) continue
+        if (Array.isArray(pre.onlyItems)) activeItems = pre.onlyItems
       }
 
-      for (const item of pending) {
+      for (const item of activeItems) {
         if (expire(item)) continue
         const facts = createFacts({ client, repo, number: item.number })
         // 按正文接单的本人 PR（#38）：依赖以正文「合并顺序」为准，依赖不必在队列里；关闭未合入、读不到、正文无效要叫醒伙伴，原因不变不重复报

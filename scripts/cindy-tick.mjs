@@ -15,13 +15,15 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readHeartbeat, recordRound, writeHeartbeat } from '../src/heartbeat.mjs'
 import { toEventLines } from '../src/events.mjs'
-import { RED_EVENT_TYPES } from '../src/ci-watch.mjs'
-import { toCindyGroupConfig, toFeishuConfig } from '../src/policy.mjs'
+import { NIGHTLY_RED_TYPE, RED_EVENT_TYPES, extractFailedJobNames, findRedReplayContext, readRunAttemptJobs } from '../src/ci-watch.mjs'
+import { readConfig, toBuildNotifyConfig, toCindyGroupConfig, toFeishuConfig } from '../src/policy.mjs'
 import { FEISHU_API, openFeishuSender } from '../src/feishu.mjs'
 import { sendRedNotices, toFeishuNote, toRedNoticePlan, toRoundFailure } from '../src/red-notice.mjs'
 import { PAUSE_REMINDER_TYPE, sendPauseReminders, toPauseFeishuNote, toPauseRoundFailure } from '../src/pause-notice.mjs'
 import { isGroupEvent, isMainResume, MAIN_RED_TYPE, toGroupBroadcast, toGroupSection } from '../src/group-notice.mjs'
 import { selectStateDir, createStore } from '../src/queue.mjs'
+import { createClientFactory } from '../src/cli.mjs'
+import { GitHubError } from '../src/github.mjs'
 
 const PROTOCOL = 'cindy-script/1'
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -97,18 +99,18 @@ export function toPartnerMessage(lines, { shadow, feishu = null, group = [], gro
   ].join('\n')
 }
 
-// 读一次 app.json，飞书和群配置独立校验：一边写坏不影响另一边（飞书不连累合法群播报，群配置写错也不连累飞书）。
-// 返回 { feishu, feishuError, group, groupError }：feishuError 是 not-configured / config-unreadable；groupError 是给人看的一句原因，没写群配置时两者都是 null
+// 读一次 app.json，飞书、群配置和 BUILD 通知配置独立校验：一边写坏不影响另一边。
+// 返回 { feishu, feishuError, group, groupError, buildNotify, buildNotifyError }
 function readAppConfig(env) {
   let raw
   try {
     const configDir = env.PRAISE_MERGE_CONFIG || join(root, 'config')
     raw = JSON.parse(readFileSync(join(configDir, 'app.json'), 'utf8'))
   } catch {
-    return { feishu: null, feishuError: 'config-unreadable', group: null, groupError: 'app.json 读不到或不是合法 JSON' }
+    return { feishu: null, feishuError: 'config-unreadable', group: null, groupError: 'app.json 读不到或不是合法 JSON', buildNotify: null, buildNotifyError: 'app.json 读不到或不是合法 JSON' }
   }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { feishu: null, feishuError: 'config-unreadable', group: null, groupError: 'app.json 不是对象' }
+    return { feishu: null, feishuError: 'config-unreadable', group: null, groupError: 'app.json 不是对象', buildNotify: null, buildNotifyError: 'app.json 不是对象' }
   }
   let feishu = null
   let feishuError = null
@@ -125,7 +127,14 @@ function readAppConfig(env) {
   } catch (err) {
     groupError = err.message
   }
-  return { feishu, feishuError, group, groupError }
+  let buildNotify = null
+  let buildNotifyError = null
+  try {
+    buildNotify = toBuildNotifyConfig(raw.build_notify)
+  } catch (err) {
+    buildNotifyError = err.message
+  }
+  return { feishu, feishuError, group, groupError, buildNotify, buildNotifyError }
 }
 
 function readFeishuConfig(env) {
@@ -217,8 +226,177 @@ function writePending(stateDir, { lines, feishuSent }) {
 // 飞书送达后还要伙伴经手的事件：带 notifySessions 的暂停超时，伙伴要用 send_to_session 通知 lead
 const needsPartner = (ev) => ev.type === PAUSE_REMINDER_TYPE && ev.notifySessions?.length > 0
 
+// BUILD 通知（#80）：main_ci_red、main_nightly_red 和带 alerted 的 main 转绿事件直接叫醒配置里的 BUILD 会话，
+// 与叫醒伙伴是两次独立调用，一边失败不影响另一边；同一「运行号 + 尝试号」只发一次。
+const BUILD_SENT_FILE = 'build-notify-sent.json'
+const BUILD_SENT_LIMIT = 200
+
+export const isBuildNotifyEvent = (ev) => ev?.type === MAIN_RED_TYPE || ev?.type === NIGHTLY_RED_TYPE || isMainResume(ev)
+
+export function toBuildDedupKey(ev) {
+  if (ev.runId != null) return `${ev.type}|${ev.repo ?? ''}|${ev.runId}:${ev.runAttempt ?? 1}`
+  return `${ev.type}|${ev.repo ?? ''}|${ev.head ?? ev.since ?? ev.reason ?? ''}`
+}
+
+export function toBuildNotifyMessage(ev) {
+  if (isMainResume(ev)) {
+    const short = String(ev.head ?? '').slice(0, 8) || (String(ev.reason ?? '').match(/:\s*([0-9a-f]{8})\b/i)?.[1] ?? 'unknown')
+    return [
+      `[事故] Mivo main 已转绿 ${short}`,
+      `运行号：${ev.runId ?? '未知'} 尝试：${ev.runAttempt ?? 1}`,
+    ].join('\n')
+  }
+  const kind = ev.type === NIGHTLY_RED_TYPE ? 'nightly' : 'main'
+  const short = String(ev.head ?? '').slice(0, 8) || 'unknown'
+  const runUrl = ev.runUrl || (ev.runId != null && ev.repo ? `https://github.com/${ev.repo}/actions/runs/${ev.runId}` : `https://github.com/${ev.repo ?? ''}/actions?query=branch%3Amain`)
+  const workflowName = ev.workflowName || (ev.type === NIGHTLY_RED_TYPE ? 'Plugin Nightly' : 'Mivo checks')
+  const failedJobs = ev.failedJobs?.length ? ev.failedJobs.join(', ') : (ev.reason || '未知')
+  const runId = ev.runId ?? '未知'
+  const runAttempt = ev.runAttempt ?? 1
+  const lastGreen = ev.lastGreenSha ? String(ev.lastGreenSha).slice(0, 8) : '未知'
+  const prs = ev.mergedPrs?.length ? ev.mergedPrs : (ev.cause?.pr != null ? [ev.cause.pr] : [])
+  const mergedText = prs.length ? prs.map((n) => `#${n}`).join(', ') : '无'
+  return [
+    `[事故] Mivo ${kind} 变红 ${short}`,
+    `运行：${runUrl}（${workflowName}，失败作业：${failedJobs}）`,
+    `运行号：${runId} 尝试：${runAttempt}`,
+    `最后一次绿：${lastGreen}；之间合入：${mergedText}`,
+    '来源：合并伙伴',
+  ].join('\n')
+}
+
+function readBuildSent(stateDir) {
+  const file = join(stateDir, BUILD_SENT_FILE)
+  if (!existsSync(file)) return []
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+function writeBuildSent(stateDir, keys) {
+  const file = join(stateDir, BUILD_SENT_FILE)
+  const trimmed = keys.slice(-BUILD_SENT_LIMIT)
+  const tmp = `${file}.tmp-${process.pid}`
+  writeFileSync(tmp, `${JSON.stringify(trimmed, null, 2)}\n`)
+  renameSync(tmp, file)
+}
+
+async function dispatchBuildNotifications({ channel, stateDir, buildSession, events }) {
+  if (!buildSession || !events.length) return { notified: 0, errors: [] }
+  const sentList = readBuildSent(stateDir)
+  const sent = new Set(sentList)
+  let notified = 0
+  const errors = []
+  for (const ev of events) {
+    const key = toBuildDedupKey(ev)
+    if (sent.has(key)) continue
+    try {
+      const receipt = await channel.call('sessions.dispatch', { target_session_id: buildSession, message: toBuildNotifyMessage(ev) })
+      if (receipt?.target_session_id !== buildSession) throw new Error('sessions.dispatch 返回无效回执')
+      sent.add(key)
+      sentList.push(key)
+      writeBuildSent(stateDir, sentList)
+      notified += 1
+    } catch (err) {
+      errors.push(err.message)
+      process.stderr.write(`cindy-tick: build_notify dispatch failed: ${err.message}\n`)
+    }
+  }
+  return { notified, errors }
+}
+
+const POS_INT = /^[1-9]\d*$/
+
+export function parseReplayArgs(argv) {
+  const i = argv.indexOf('--replay-red')
+  if (i < 0) return null
+  const runIdRaw = argv[i + 1]
+  if (!POS_INT.test(String(runIdRaw ?? ''))) throw new Error(`--replay-red 需要正整数运行号，实际 ${JSON.stringify(runIdRaw)}`)
+  const attemptIdx = argv.indexOf('--attempt')
+  const attemptRaw = attemptIdx >= 0 ? argv[attemptIdx + 1] : '1'
+  if (!POS_INT.test(String(attemptRaw ?? ''))) throw new Error(`--attempt 需要正整数尝试号，实际 ${JSON.stringify(attemptRaw)}`)
+  const repoIdx = argv.indexOf('--repo')
+  const repo = repoIdx >= 0 ? argv[repoIdx + 1] : null
+  if (repoIdx >= 0 && (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo))) throw new Error(`--repo 格式不对，实际 ${JSON.stringify(repo)}`)
+  const cfgIdx = argv.indexOf('--config')
+  const configDir = cfgIdx >= 0 ? argv[cfgIdx + 1] : null
+  return { runId: Number(runIdRaw), attempt: Number(attemptRaw), repo, configDir }
+}
+
+// 回放指定运行号的某次尝试：只叫醒 BUILD，不发群、不发飞书、不改任何车道或队列状态文件
+export async function replayRedRun({ env = process.env, channel, runId, attempt = 1, repo = null, configDir = null, fetchImpl = fetch }) {
+  const dir = configDir || env.PRAISE_MERGE_CONFIG || join(root, 'config')
+  const { app, policy } = readConfig(dir, { strictNotify: false })
+  const buildSession = app.buildNotify?.session
+  if (!buildSession) throw new Error('app.json 未配置 build_notify.session，无法回放叫醒 BUILD')
+  const clientFor = createClientFactory(app, { fetchImpl, baseUrl: env.PRAISE_MERGE_GITHUB_API || undefined, shadow: true })
+  const candidates = repo
+    ? [repo]
+    : Object.values(policy.repos).filter((r) => r.lane === 'mivo').map((r) => r.name)
+  if (!candidates.length) throw new Error('policy.json 中没有 mivo 车道仓库')
+  let matchedRepo = null
+  let run = null
+  let lastErr = null
+  for (const cand of candidates) {
+    const client = clientFor(cand)
+    try {
+      run = await client.request('GET', `/repos/${cand}/actions/runs/${runId}/attempts/${attempt}`)
+      matchedRepo = cand
+      break
+    } catch (err) {
+      lastErr = err
+      if (!(err instanceof GitHubError && err.status === 404)) throw err
+    }
+  }
+  if (!run || !matchedRepo) throw lastErr ?? new Error(`找不到运行 ${runId} 第 ${attempt} 次尝试`)
+  const client = clientFor(matchedRepo)
+  const repoPolicy = policy.repos[matchedRepo.toLowerCase()]
+  let failedJobs = []
+  try {
+    failedJobs = extractFailedJobNames(await readRunAttemptJobs({ client, repo: matchedRepo, runId, attempt }))
+  } catch {
+    failedJobs = []
+  }
+  const nightlyWorkflow = app.buildNotify?.nightlyWorkflow
+  const isNightly = Boolean(nightlyWorkflow && String(run.path ?? '').endsWith(`/${nightlyWorkflow}`))
+  let contextInfo = { lastGreenSha: null, mergedPrs: [] }
+  try {
+    contextInfo = await findRedReplayContext({
+      client,
+      repo: matchedRepo,
+      branch: 'main',
+      sha: run.head_sha,
+      workflow: repoPolicy?.mivoCiWorkflow ?? 'ci.yml',
+    })
+  } catch {
+    contextInfo = { lastGreenSha: null, mergedPrs: [] }
+  }
+  const ev = {
+    type: isNightly ? NIGHTLY_RED_TYPE : MAIN_RED_TYPE,
+    repo: matchedRepo,
+    branch: 'main',
+    head: run.head_sha,
+    reason: `main ${String(run.head_sha ?? '').slice(0, 8)} ${failedJobs.length ? failedJobs.map((j) => `${j}=failure`).join(', ') : `CI=${run.conclusion ?? run.status ?? 'unknown'}`}`,
+    runId: run.id ?? runId,
+    runAttempt: run.run_attempt ?? attempt,
+    runUrl: run.html_url || `https://github.com/${matchedRepo}/actions/runs/${runId}/attempts/${attempt}`,
+    workflowName: run.name || repoPolicy?.mivoCiWorkflow || 'Mivo checks',
+    ...(failedJobs.length ? { failedJobs } : {}),
+    ...(contextInfo.lastGreenSha ? { lastGreenSha: contextInfo.lastGreenSha } : {}),
+    ...(contextInfo.mergedPrs.length ? { mergedPrs: contextInfo.mergedPrs } : {}),
+  }
+  const message = toBuildNotifyMessage(ev)
+  const receipt = await channel.call('sessions.dispatch', { target_session_id: buildSession, message })
+  if (receipt?.target_session_id !== buildSession) throw new Error('sessions.dispatch 返回无效回执')
+  return { replay: true, repo: matchedRepo, runId: ev.runId, attempt: ev.runAttempt, head: ev.head ?? null, dispatched: true, target: buildSession }
+}
+
 async function main() {
   const env = process.env
+  const replay = parseReplayArgs(process.argv.slice(2))
   if (env.CINDY_SCRIPT_PROTOCOL !== '1' && env.XDT_MAKER_SCRIPT_PROTOCOL !== '1') {
     process.stderr.write('必须在 Cindy script 调度下运行，拒绝空跑\n')
     process.exitCode = 1
@@ -227,6 +405,11 @@ async function main() {
   const channel = createChannel()
   try {
     const context = await channel.start()
+    if (replay) {
+      const summary = await replayRedRun({ env, channel, ...replay })
+      channel.complete(JSON.stringify(summary))
+      return
+    }
     const stateDir = selectStateDir(env)
     createStore(stateDir) // 确保目录存在
 
@@ -251,7 +434,12 @@ async function main() {
     // 2026-12-10 起：配了 cindy_group 时，main 变红、暂停超时、发过告警的 main 恢复发 Cindy 群（由伙伴发，这里只生成群播报）；集成分支变红照旧发飞书。
     // 群配置读不到或格式错时，变红和暂停超时仍按飞书处理，并在给伙伴的消息里写一行原因，不静默吞掉通知
     const resumed = parsed.filter(isMainResume)
-    const app = red.some((ev) => ev.type === MAIN_RED_TYPE) || pauseReminders.length || resumed.length ? readAppConfig(env) : null
+    const buildEvents = (round.result?.events ?? []).filter(isBuildNotifyEvent)
+    const app = red.some((ev) => ev.type === MAIN_RED_TYPE) || pauseReminders.length || resumed.length || buildEvents.length ? readAppConfig(env) : null
+    const buildResult = await dispatchBuildNotifications({ channel, stateDir, buildSession: app?.buildNotify?.session ?? null, events: buildEvents })
+    if (buildResult.notified) summary.buildNotified = buildResult.notified
+    if (buildResult.errors.length) summary.buildNotifyErrors = buildResult.errors
+
     const groupCfg = app?.group ?? null
     const groupNote = app?.groupError ? `Cindy 群播报没配好（${app.groupError}）：main 变红和暂停超时已改按飞书处理，main 恢复这一轮没有群播报。` : null
     const group = groupCfg ? parsed.filter(isGroupEvent).map((ev) => toGroupBroadcast(ev, groupCfg)) : []

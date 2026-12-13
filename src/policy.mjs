@@ -171,7 +171,7 @@ export function toAppConfig(raw, { strictNotify = true } = {}) {
     installations[owner.toLowerCase()] = id
   }
   // 影子模式默认开：只有显式写 false 才真的写 GitHub
-  return { appId: raw.app_id, keyPath: raw.key_path, installations, shadow: raw.shadow !== false, feishu: toOptionalNotify(toFeishuConfig, raw.feishu, strictNotify), cindyGroup: toOptionalNotify(toCindyGroupConfig, raw.cindy_group, strictNotify) }
+  return { appId: raw.app_id, keyPath: raw.key_path, installations, shadow: raw.shadow !== false, feishu: toOptionalNotify(toFeishuConfig, raw.feishu, strictNotify), cindyGroup: toOptionalNotify(toCindyGroupConfig, raw.cindy_group, strictNotify), buildNotify: toOptionalNotify(toBuildNotifyConfig, raw.build_notify, strictNotify) }
 }
 
 // app.json 可选的 feishu 段（#48）：CI 变红时用飞书「Mivo」机器人发私聊。不写就是 null（不发飞书）；
@@ -211,6 +211,41 @@ export function toCindyGroupConfig(raw) {
     mentions[login.toLowerCase()] = actorId.trim()
   }
   return { groupId: raw.group_id.trim(), name: raw.name?.trim() || null, mentions }
+}
+
+// app.json 可选的 build_notify 段（#80）：main 变红/转绿与 nightly 变红时叫醒 BUILD，及 main 红暂停时的 main-fix 放行配置。
+// 不写就是 null（保持原行为）。session / nightly_workflow / main_fix_label / main_fix_actors 均可选；
+// 配了 main_fix_label 时必须配非空的 main_fix_actors，避免任何人随手打标签绕过暂停。
+export function toBuildNotifyConfig(raw) {
+  if (raw === undefined || raw === null) return null
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('app.json.build_notify 应为对象')
+  let session = null
+  if (raw.session !== undefined && raw.session !== null) {
+    if (typeof raw.session !== 'string' || !raw.session.trim()) throw new Error('app.json.build_notify.session 应为非空字符串')
+    session = raw.session.trim()
+  }
+  let nightlyWorkflow = null
+  if (raw.nightly_workflow !== undefined && raw.nightly_workflow !== null) {
+    if (typeof raw.nightly_workflow !== 'string' || !/^[\w.-]+\.ya?ml$/.test(raw.nightly_workflow.trim())) {
+      throw new Error(`app.json.build_notify.nightly_workflow 应为 workflow 文件名，实际 ${JSON.stringify(raw.nightly_workflow)}`)
+    }
+    nightlyWorkflow = raw.nightly_workflow.trim()
+  }
+  let mainFixLabel = null
+  if (raw.main_fix_label !== undefined && raw.main_fix_label !== null) {
+    if (typeof raw.main_fix_label !== 'string' || !raw.main_fix_label.trim()) throw new Error('app.json.build_notify.main_fix_label 应为非空字符串')
+    mainFixLabel = raw.main_fix_label.trim()
+  }
+  let mainFixActors = []
+  if (raw.main_fix_actors !== undefined && raw.main_fix_actors !== null) {
+    if (!Array.isArray(raw.main_fix_actors) || raw.main_fix_actors.length === 0 || raw.main_fix_actors.some((a) => typeof a !== 'string' || !a.trim())) {
+      throw new Error('app.json.build_notify.main_fix_actors 应为非空字符串数组')
+    }
+    mainFixActors = raw.main_fix_actors.map((a) => a.trim())
+  } else if (mainFixLabel) {
+    throw new Error('app.json.build_notify.main_fix_actors 应为非空字符串数组')
+  }
+  return { session, nightlyWorkflow, mainFixLabel, mainFixActors }
 }
 
 // 逐仓条目优先，没有再用这个 owner 的默认条目（PraiseZhu/*）；排除仓一律没有条目

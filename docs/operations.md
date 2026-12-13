@@ -289,6 +289,23 @@ Mivo CI 变红：integration/generation-recovery
 | 名册里的邮箱飞书查不到（`feishu-user-not-found`） | 邮箱在飞书查不到人 | 核对名册里的邮箱；兜底收件人自己查不到时核对 `feishu.to_email` |
 | 飞书没发出去（`send-<code>`、`timeout`、`network`） | 飞书拒收或没连上 | 把原因码告诉用户；常见是机器人的可用范围不包含这个人 |
 
+### main 提前判红、叫醒 BUILD、nightly 只通知与 main-fix 放行（2026-12-13 起，PraiseZhu/praise-merge#80）
+
+- **提前判红**：main 上主检查工作流还在跑（`status !== 'completed'`）时，引擎按运行号和尝试号读取该次尝试的作业列表（`GET /repos/{repo}/actions/runs/{id}/attempts/{n}/jobs`）；任一作业结论为 `failure`、`timed_out` 或 `startup_failure` 时，本轮立即产出 `main_ci_red`（附带运行号、尝试号、运行链接、工作流名、失败作业名）并暂停车道，不等整轮运行结束。没有失败作业时仍只暂停、不产出 `main_ci_red`。同一提交同一尝试只报一次；重跑新尝试若再次失败会再报。
+- **群播报软封提示**：配了 `cindy_group` 时，`main_ci_red` 群播报首行固定为「main 的检查红了，合并伙伴已暂停自动合并。请大家先别手动合并 PR，原因稍后在这条下面补上，转绿后会再通知。」，其后接原因、弄红它的 PR 与链接，照常 `@` 弄红它的作者。
+- **叫醒 BUILD**：在运行机 `config/app.json` 增加可选段 `build_notify`（写法见 `config/app.example.json`；不写则保持原行为，仓库里不写私有仓名、会话 ID 或本机路径）：
+  - `session`：BUILD 会话地址。`main_ci_red`、`main_nightly_red` 和带 `alerted` 的 main `lane_resumed` 出现时，巡检脚本直接调 `sessions.dispatch` 叫醒 BUILD，与叫醒合并伙伴是两次独立调用，一边失败不影响另一边。同一「运行号 + 尝试号」在状态目录 `build-notify-sent.json` 去重，只发一次。没配 `build_notify.session` 时不发、不报错。
+  - 变红消息首行为 `[事故] Mivo main 变红 <8 位提交号>`（nightly 为 `[事故] Mivo nightly 变红 <8 位提交号>`），包含运行链接、工作流名、失败作业名、运行号与尝试号、最后一次绿的提交号、之间合入的 PR 号与 `来源：合并伙伴`；转绿首行为 `[事故] Mivo main 已转绿 <8 位提交号>`，第二行为 `运行号：<运行号> 尝试：<尝试号>`。
+- **nightly 只通知、不暂停**：配了 `build_notify.nightly_workflow`（如 `plugin-nightly.yml`）时，每轮查 main 上最新一轮 nightly；失败时产出 `main_nightly_red` 并只叫醒 BUILD（不发群、不发飞书、不叫醒伙伴、不暂停车道），同一轮里满足条件的 PR 照常合并。
+- **`main-fix` 放行**：配了 `build_notify.main_fix_label`（如 `main-fix`）和 `build_notify.main_fix_actors`（如 `["praisebuild[bot]"]`）时，车道**仅在因 main 变红暂停期间**放行指向 `main`、带有该标签且最近一次 `labeled` 事件操作者在名单里的 PR。放行只跳过「main 红暂停」这一条，其余全部门禁、写前复核和合并后父提交核对照旧；无标签或名单外账号打标签的 PR 仍不处理；`main_not_checked`、CI 仍在跑无失败作业或车道冻结等其他暂停/阻断状态下不放行。
+- **回放演练命令**：在 Cindy script 调度环境（`CINDY_SCRIPT_PROTOCOL=1`）下执行：
+
+  ```sh
+  node scripts/cindy-tick.mjs --replay-red <运行号> --attempt <n> [--repo <owner/repo>] [--config <配置目录>]
+  ```
+
+  只读取该次尝试的运行与作业信息并按约定的事故消息格式叫醒 BUILD 1 次；不发群、不发飞书、不叫醒伙伴，也不改写 `lanes.json` 等任何车道或队列状态文件。
+
 ### 合入后通知发起合并的会话（2026-11-07 起）
 
 `merged` 事件除了告诉用户，还要通知发起这次合并的会话：「批准执行」的 lead 收到通知才会派下一批（用户 2026-11-07 定）。合并请求或通知登记里的 `notify_session` 就是这个会话的地址（`<deviceId>::<会话 id>`），伙伴把它们原样存在 `requests/` 下。自动接单合入的本人 PR 没有合并请求，地址来自 lead 发的通知登记（2026-11-08 起，PraiseZhu/praise-merge#40）。对每条 `merged` 事件按顺序做：
