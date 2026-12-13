@@ -66,6 +66,9 @@ export async function readRunAttemptJobs({ client, repo, runId, attempt = 1 }) {
     total = data?.total_count ?? jobs.length
     if (batch.length < 100 || jobs.length >= total) break
   }
+  if (jobs.length < total && extractFailedJobNames(jobs).length === 0) {
+    throw new Error(`jobs 读不全：共 ${total} 个，只读到 ${jobs.length} 个`)
+  }
   return jobs
 }
 

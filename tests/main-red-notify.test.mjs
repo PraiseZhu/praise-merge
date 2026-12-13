@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { classifyBranchCi, readLatestNightlyRun } from '../src/ci-watch.mjs'
+import { classifyBranchCi, readLatestNightlyRun, readRunAttemptJobs } from '../src/ci-watch.mjs'
 import { toBuildNotifyConfig, toAppConfig } from '../src/policy.mjs'
 import { toGroupBroadcast } from '../src/group-notice.mjs'
 import { toBuildNotifyMessage } from '../scripts/cindy-tick.mjs'
@@ -153,6 +153,28 @@ test('#80 SC1 classifyBranchCi：in_progress 已有失败作业（failure/timed_
 
   const pending = classifyBranchCi(NO_FAILED.run, null, NO_FAILED.jobs)
   assert.equal(pending.state, 'pending')
+})
+
+test('#80 readRunAttemptJobs：超过 10 页读不全且已读页无失败作业时抛错，已读页有失败作业时仍返回失败结果', async () => {
+  const fullPages = (failedOnPage1) => ({
+    request: async (_m, path) => {
+      const page = Number(new URL(`https://api.github.com${path}`).searchParams.get('page'))
+      const jobs = Array.from({ length: 100 }, (_, i) => ({
+        id: (page - 1) * 100 + i + 1,
+        name: `job-${page}-${i}`,
+        status: 'completed',
+        conclusion: failedOnPage1 && page === 1 && i === 0 ? 'failure' : 'success',
+      }))
+      return { total_count: 1050, jobs }
+    },
+  })
+  await assert.rejects(
+    readRunAttemptJobs({ client: fullPages(false), repo: MIVO, runId: 1, attempt: 1 }),
+    /jobs 读不全：共 1050 个，只读到 1000 个/,
+  )
+  const partialWithFailure = await readRunAttemptJobs({ client: fullPages(true), repo: MIVO, runId: 1, attempt: 1 })
+  assert.equal(partialWithFailure.length, 1000)
+  assert.equal(classifyBranchCi(ONE_FAILED.run, null, partialWithFailure).state, 'red')
 })
 
 test('#80 SC1 Mivo 车道：用仿 12-10 夹具 in_progress + 1 个失败作业本轮即产出 main_ci_red 并暂停；同提交同尝试第二轮不重复；无失败作业不产出 main_ci_red', async () => {

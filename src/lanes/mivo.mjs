@@ -143,12 +143,14 @@ export default {
     const latest = await readBranchCiRun({ client, repo, branch: MAIN, sha: mainSha, workflow })
     const ciHold = toCiRunHold(latest)
     let jobs = null
+    let jobsReadError = null
     const jobWatchEvents = []
     if (latest?.id != null && (latest.status !== 'completed' || Boolean(ciHold) || latest.conclusion === 'failure')) {
       try {
         jobs = await readRunAttemptJobs({ client, repo, runId: latest.id, attempt: latest.run_attempt ?? 1 })
       } catch (err) {
-        jobWatchEvents.push({ type: 'ci_watch_failed', repo, branch: MAIN, reason: `main 读取作业列表失败（${err.message}）` })
+        jobsReadError = `main 读取作业列表失败（${err.message}）`
+        jobWatchEvents.push({ type: 'ci_watch_failed', repo, branch: MAIN, reason: jobsReadError })
       }
     }
     const verdict = ciHold ? null : await checkMain({ client, repo, sha: mainSha })
@@ -158,7 +160,7 @@ export default {
       : []
     if (ciHold) return await pause(`main_ci_not_success: ${mainSha.slice(0, 8)} ${ciHold}`, await mainRed(mainSha, ci), [...jobWatchEvents, ...nightlyEvents], { isMainRed: ci.state === 'red', mainSha })
     const notGreen = toNotGreenText(verdict)
-    if (notGreen || ci.state === 'red') return await pause(`main_checks_not_green: ${mainSha.slice(0, 8)} ${notGreen ?? ci.detail}`, await mainRed(mainSha, ci), [...jobWatchEvents, ...nightlyEvents, ...verdict.events], { isMainRed: ci.state === 'red', mainSha })
+    if (notGreen || ci.state === 'red' || jobsReadError) return await pause(`main_checks_not_green: ${mainSha.slice(0, 8)} ${notGreen ?? (ci.state === 'red' ? ci.detail : jobsReadError)}`, await mainRed(mainSha, ci), [...jobWatchEvents, ...nightlyEvents, ...verdict.events], { isMainRed: ci.state === 'red', mainSha })
     // 只有这次暂停期间发过群告警（main_ci_red 或 lane_pause_reminder）才标 alerted，避免正常合入跑绿 CI 刷屏
     const alerted = Boolean(laneState.pauseAlerted || laneState.pauseReminded || laneState.mainRedSha)
     toMainRedEvents({ repo, laneState, sha: mainSha, ci, workflow })
