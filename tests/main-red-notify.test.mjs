@@ -262,6 +262,49 @@ test('#80 SC1 Mivo 车道：用仿 12-10 夹具 in_progress + 1 个失败作业�
   assert.deepEqual(ofType(rSup.events, 'main_ci_red'), [])
 })
 
+test('#80 Mivo 车道：completed/failure 且 check run 全绿时，读作业列表报错（500 或分页读不全）必须暂停、记 ci_watch_failed 且绝不合并', async () => {
+  const head = ONE_FAILED.run.head_sha
+
+  // 1) jobs 端点返回 500
+  const world500 = makeMivoWorld({ mergeQueue: null, mainSha: head })
+  world500.mainRuns[head] = { ...ONE_FAILED.run, status: 'completed', conclusion: 'failure' }
+  world500.runAttemptJobsFail = { '48498875583:1': 500 }
+  world500.branchChecks[head] = greenBranchChecks()
+  world500.workflowRuns[head] = [pushWorkflowRun()]
+  const env500 = await makeMivoEnv({ world: world500 })
+  seedMivoItem(env500.store, 1)
+  const r500 = await runTick({ ...env500, now: Date.now() })
+  assert.equal(merges(env500).length, 0, '读作业列表返回 500 时绝不能放行合并')
+  const paused500 = ofType(r500.events, 'lane_paused')
+  assert.equal(paused500.length, 1)
+  assert.match(paused500[0].reason, /^main_checks_not_green: .*main 读取作业列表失败/)
+  assert.equal(ofType(r500.events, 'ci_watch_failed').length, 1)
+  assert.deepEqual(ofType(r500.events, 'main_ci_red'), [])
+
+  // 2) jobs 超过 10 页读不全（1050 个 job，前 10 页均为 success）
+  const worldTrunc = makeMivoWorld({ mergeQueue: null, mainSha: head })
+  worldTrunc.mainRuns[head] = { ...ONE_FAILED.run, status: 'completed', conclusion: 'failure' }
+  worldTrunc.runAttemptJobs = {
+    '48498875583:1': Array.from({ length: 1050 }, (_, i) => ({
+      id: i + 1,
+      name: `job-${i + 1}`,
+      status: 'completed',
+      conclusion: 'success',
+    })),
+  }
+  worldTrunc.branchChecks[head] = greenBranchChecks()
+  worldTrunc.workflowRuns[head] = [pushWorkflowRun()]
+  const envTrunc = await makeMivoEnv({ world: worldTrunc })
+  seedMivoItem(envTrunc.store, 1)
+  const rTrunc = await runTick({ ...envTrunc, now: Date.now() })
+  assert.equal(merges(envTrunc).length, 0, '作业列表超过 10 页读不全时绝不能放行合并')
+  const pausedTrunc = ofType(rTrunc.events, 'lane_paused')
+  assert.equal(pausedTrunc.length, 1)
+  assert.match(pausedTrunc[0].reason, /jobs 读不全/)
+  assert.equal(ofType(rTrunc.events, 'ci_watch_failed').length, 1)
+  assert.deepEqual(ofType(rTrunc.events, 'main_ci_red'), [])
+})
+
 // SC2：叫醒 BUILD（main 变红 / 转绿 / 去重 / 没配不报错 / 抛错不影响伙伴）
 
 test('#80 SC2 cindy-tick：main_ci_red 与带 alerted 的 lane_resumed 按约定格式叫醒 BUILD，同运行号+尝试号只发一次，没配不发，BUILD 抛错不影响伙伴', async () => {
