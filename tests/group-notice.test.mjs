@@ -120,7 +120,7 @@ test('群播报：main 变红正文首行请大家先别手动合并 PR 并接�
 test('群播报：暂停超时只换末尾说明（保留只提醒一次的意思），不 @ 人；恢复一句话带 actions 链接，不 @ 人；键按暂停开始时间区分', () => {
   const p = toGroupBroadcast(PAUSE, cfg)
   assert.deepEqual(p.text.split('\n').slice(0, -1), toPauseReminderText(PAUSE).split('\n').slice(0, -1))
-  assert.equal(p.text.split('\n').at(-1), '（同一原因暂停超过 30 分钟仅提醒一次；合并伙伴自动通报）')
+  assert.equal(p.text.split('\n').at(-1), '（同一提交暂停超过 30 分钟仅提醒一次；合并伙伴自动通报）')
   assert.deepEqual(p.mentionActorIds, [])
   assert.equal(p.idempotencyKey, `pm.pause.${MIVO.replace('/', '.')}.2026-12-10T01:02:03.000Z`)
   assert.match(p.idempotencyKey, KEY_RE)

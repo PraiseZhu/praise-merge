@@ -102,16 +102,25 @@ export default {
     const pause = async (reason, red = [], extra = [], { isMainRed = false, mainSha = null } = {}) => {
       delete laneState.checkedMainSha
       const events = []
-      // 升级前落盘的 lanes.json 只有 pauseReminded（发过暂停超时提醒）：先记进 pauseAlerted，下面换原因删掉 pauseReminded 时不丢
+      // 恢复播报要记住整个暂停期间的告警，即使中途换了提交。
       if (laneState.pauseReminded) laneState.pauseAlerted = true
-      if (laneState.paused !== reason) {
+      // 旧版只在暂停原因里保存提交前 8 位。升级后按完整提交号计时。
+      const previous = laneState.paused
+      const sameCommit = laneState.pausedMainSha
+        ? laneState.pausedMainSha === mainSha
+        : /^main_(?:ci_not_success|checks_not_green): ([0-9a-f]{8})\b/.exec(previous)?.[1] === mainSha.slice(0, 8)
+      const waitingForCi = reason.startsWith('main_ci_not_success:')
+      const ciNotified = sameCommit && (laneState.pauseCiNotified || previous?.startsWith('main_ci_not_success:'))
+      if (!sameCommit || (waitingForCi ? !ciNotified : previous !== reason)) {
         events.push({ type: 'lane_paused', repo, reason })
-        laneState.paused = reason
+      }
+      laneState.paused = reason
+      laneState.pausedMainSha = mainSha
+      laneState.pauseCiNotified = waitingForCi || Boolean(ciNotified)
+      if (!sameCommit || !laneState.pausedSince || Number.isNaN(Date.parse(laneState.pausedSince))) {
         laneState.pausedSince = new Date(now).toISOString()
-        delete laneState.pauseReminded
-      } else if (!laneState.pausedSince || Number.isNaN(Date.parse(laneState.pausedSince))) {
-        // 兼容升级前落盘的 lanes.json（只有 paused 字符串）：从本轮起重新计时
-        laneState.pausedSince = new Date(now).toISOString()
+      }
+      if (!sameCommit) {
         delete laneState.pauseReminded
       }
       if (red.length) laneState.pauseAlerted = true
@@ -177,6 +186,8 @@ export default {
         }]
       : []
     delete laneState.paused
+    delete laneState.pausedMainSha
+    delete laneState.pauseCiNotified
     delete laneState.pausedSince
     delete laneState.pauseReminded
     delete laneState.pauseAlerted

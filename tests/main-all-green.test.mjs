@@ -177,9 +177,16 @@ test('正常合入跑完绿色 CI（从未变红也未暂停超时）产生的 l
   assert.ok(reminded.events.some((e) => e.type === 'lane_pause_reminder'))
   world.mainRuns[MIVO_MAIN] = { status: 'completed', conclusion: 'success' }
   world.branchChecks[MIVO_MAIN] = [...greenBranchChecks(), run(999, CODEQL, 'in_progress')]
-  await runTick({ ...env, now: t0 + 42 * 60_000 })
+  const changed = await runTick({ ...env, now: t0 + 42 * 60_000 })
+  assert.deepEqual(types(changed.events), ['lane_paused'])
+  assert.equal(lane(env).pausedSince, new Date(t0 + 10 * 60_000).toISOString())
+  assert.equal(lane(env).pauseReminded, true)
+  assert.deepEqual(types((await runTick({ ...env, now: t0 + 73 * 60_000 })).events), [])
   world.branchChecks[MIVO_MAIN] = greenBranchChecks()
-  const alerted = await runTick({ ...env, now: t0 + 43 * 60_000 })
+  world.mainRuns[MIVO_MAIN] = { status: 'queued', conclusion: null }
+  assert.deepEqual(types((await runTick({ ...env, now: t0 + 74 * 60_000 })).events), [], '同一暂停期间回到等 CI 也不重发')
+  world.mainRuns[MIVO_MAIN] = { status: 'completed', conclusion: 'success' }
+  const alerted = await runTick({ ...env, now: t0 + 75 * 60_000 })
   const alertedResumed = alerted.events.find((e) => e.type === 'lane_resumed')
   assert.equal(alertedResumed?.alerted, true)
 })
@@ -192,7 +199,7 @@ test('升级前的车道状态只有 pauseReminded（发过暂停超时提醒）
   const t0 = Date.parse('2026-12-10T10:00:00.000Z')
   env.store.saveLanes({ [MIVO]: { paused: 'main_ci_not_success: aaaaaaaa queued/null', pausedSince: new Date(t0 - 50 * 60_000).toISOString(), pauseReminded: true } })
   const changed = await runTick({ ...env, now: t0 })
-  assert.deepEqual(types(changed.events), ['lane_paused'], '原因变了')
+  assert.deepEqual(types(changed.events), [], '同一提交只换 CI 状态，不重复叫醒')
   world.mainRuns[MIVO_MAIN] = { status: 'completed', conclusion: 'success' }
   const resumed = (await runTick({ ...env, now: t0 + 60_000 })).events.find((e) => e.type === 'lane_resumed')
   assert.equal(resumed?.alerted, true)

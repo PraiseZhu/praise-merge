@@ -11,7 +11,7 @@ export const MAIN_RED_TYPE = 'main_ci_red'
 export const RESUMED_TYPE = 'lane_resumed'
 export const MAIN_RED_GROUP_LEAD = 'main 的检查红了，合并伙伴已暂停自动合并。请大家先别手动合并 PR，原因稍后在这条下面补上，转绿后会再通知。'
 const GROUP_FOOTER = '（合并伙伴自动通报）'
-const PAUSE_GROUP_FOOTER = '（同一原因暂停超过 30 分钟仅提醒一次；合并伙伴自动通报）'
+const PAUSE_GROUP_FOOTER = '（同一提交暂停超过 30 分钟仅提醒一次；合并伙伴自动通报）'
 const KEY_MAX = 160
 
 // 恢复要发群的条件：之前的暂停原因是 main 的检查没全绿（main_ci_not_success / main_checks_not_green），

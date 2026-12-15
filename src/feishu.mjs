@@ -106,7 +106,7 @@ export function toCiRedText({ type, repo, branch, head, reason = '', cause, owne
 }
 
 // 车道暂停超时事件（lane_pause_reminder，#64）→ 飞书正文（复用 Mivo 机器人发给用户）。
-export function toPauseReminderText({ repo, reason = '', since = '', prs = [] }, { footer = '（同一原因暂停超过 30 分钟仅提醒一次；合并伙伴自动通知，在这里回复没人收得到）' } = {}) {
+export function toPauseReminderText({ repo, reason = '', since = '', prs = [] }, { footer = '（同一提交暂停超过 30 分钟仅提醒一次；合并伙伴自动通知，在这里回复没人收得到）' } = {}) {
   const waiting = prs.length ? prs.map((n) => `#${n}`).join('、') : '无'
   return [
     `合并车道暂停超时：${repo}`,
