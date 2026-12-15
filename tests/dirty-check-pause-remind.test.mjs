@@ -1,4 +1,4 @@
-// #64：脏 check run（conclusion 和有效 completed_at 都有值）按已跑完处理 + 同一车道同一原因暂停超过 30 分钟提醒一次
+// #64、#82：脏 check run 按已跑完处理，同一车道同一提交暂停超过 30 分钟提醒一次
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
@@ -162,9 +162,73 @@ test('#64 SC2 门禁不放宽：PR 缺少必需检查仍不合并', async () => 
   assert.match(item(env, 1).reason, /required_checks: verify=missing/)
 })
 
-// ---------- SC3：同一车道同一原因暂停超过 30 分钟提醒一次；换原因或恢复后重新计时 ----------
+test('#82 SC1 同一提交 CI 反复排队只通知一次，恢复时保留最新原因', async () => {
+  const world = noQueue()
+  const env = await makeMivoEnv({ world })
+  seedMivoItem(env.store, 1)
+  const notices = []
+  for (const [i, status] of ['queued', 'in_progress', 'queued', 'in_progress'].entries()) {
+    world.mainRuns[MIVO_MAIN] = { status, conclusion: null }
+    const { events } = await runTick({ ...env, now: T0 + i * MIN })
+    notices.push(types(events))
+    assert.equal(lane(env).paused, `main_ci_not_success: aaaaaaaa ${status}/null`)
+  }
+  assert.deepEqual(notices, [['lane_paused'], [], [], []])
+  world.mainRuns[MIVO_MAIN] = { status: 'completed', conclusion: 'success' }
+  const { events } = await runTick({ ...env, now: T0 + 4 * MIN })
+  assert.equal(events.find(e => e.type === 'lane_resumed')?.reason, 'main_ci_not_success: aaaaaaaa in_progress/null')
+})
 
-test('#64 SC3 同一原因暂停：<=30 分钟不发，超过 30 分钟发一次 lane_pause_reminder（含仓/原因/开始时间/等待 PR/notifySessions），后续不重复发', async () => {
+test('#82 SC2 CI 状态变化时，超时仍从首次暂停算起，提醒只发一次', async () => {
+  const world = noQueue()
+  const env = await makeMivoEnv({ world })
+  seedMivoItem(env.store, 1)
+  for (const [minute, status] of [[0, 'queued'], [10, 'in_progress'], [20, 'queued'], [31, 'in_progress'], [40, 'queued'], [80, 'in_progress']]) {
+    world.mainRuns[MIVO_MAIN] = { status, conclusion: null }
+    const { events } = await runTick({ ...env, now: T0 + minute * MIN })
+    const reminders = events.filter(e => e.type === PAUSE_REMINDER_TYPE)
+    assert.equal(reminders.length, minute === 31 ? 1 : 0)
+    if (minute === 31) {
+      assert.equal(reminders[0].since, new Date(T0).toISOString())
+      assert.equal(reminders[0].reason, 'main_ci_not_success: aaaaaaaa in_progress/null')
+    }
+  }
+})
+
+test('#82 SC4 暂停中 main 换到另一提交，即使前 8 位相同也重新通知和计时', async () => {
+  const world = noQueue()
+  world.mainRuns[MIVO_MAIN] = { status: 'queued', conclusion: null }
+  const env = await makeMivoEnv({ world })
+  seedMivoItem(env.store, 1)
+  await runTick({ ...env, now: T0 })
+  assert.deepEqual(types((await runTick({ ...env, now: T0 + 31 * MIN })).events), [PAUSE_REMINDER_TYPE])
+  world.mainSha = 'aaaaaaaa' + 'b'.repeat(32)
+  world.mainRuns[world.mainSha] = { status: 'queued', conclusion: null }
+  const changed = T0 + 35 * MIN
+  assert.deepEqual(types((await runTick({ ...env, now: changed })).events), ['lane_paused'])
+  assert.equal(lane(env).pausedSince, new Date(changed).toISOString())
+  assert.deepEqual(types((await runTick({ ...env, now: changed + 29 * MIN })).events), [])
+  const { events } = await runTick({ ...env, now: changed + 31 * MIN })
+  assert.deepEqual(types(events), [PAUSE_REMINDER_TYPE])
+  assert.equal(events[0].since, new Date(changed).toISOString())
+})
+
+for (const previous of ['aaaaaaaa', 'bbbbbbbb', 'unknown']) {
+  test(`#82 SC5 升级时从旧原因识别提交 ${previous}`, async () => {
+    const world = noQueue()
+    world.mainRuns[MIVO_MAIN] = { status: 'in_progress', conclusion: null }
+    const env = await makeMivoEnv({ world })
+    const pausedSince = new Date(T0 - 50 * MIN).toISOString()
+    env.store.saveLanes({ [MIVO]: { paused: `main_ci_not_success: ${previous} queued/null`, pausedSince, pauseReminded: true } })
+    const { events } = await runTick({ ...env, now: T0 })
+    const same = previous === 'aaaaaaaa'
+    assert.deepEqual(types(events), same ? [] : ['lane_paused'])
+    assert.equal(lane(env).pausedSince, same ? pausedSince : new Date(T0).toISOString())
+    assert.equal(lane(env).pauseReminded, same ? true : undefined)
+  })
+}
+
+test('#64 SC3 同一提交暂停：<=30 分钟不发，超过 30 分钟发一次 lane_pause_reminder（含仓/原因/开始时间/等待 PR/notifySessions），后续不重复发', async () => {
   const world = noQueue()
   world.branchChecks[MIVO_MAIN] = [...greenBranchChecks(), { id: 950, name: 'verify', status: 'in_progress', conclusion: null, completed_at: null }]
   const env = await makeMivoEnv({ world })
@@ -202,7 +266,7 @@ test('#64 SC3 同一原因暂停：<=30 分钟不发，超过 30 分钟发一次
   assert.deepEqual(types((await runTick({ ...env, now: T0 + 60 * MIN })).events), [])
 })
 
-test('#64 SC3 换原因或恢复后重新计时，超过 30 分钟后再次提醒一次', async () => {
+test('#64 SC3 / #82 SC4 换检查明细保留计时，恢复后再暂停才重新计时', async () => {
   const world = noQueue()
   world.branchChecks[MIVO_MAIN] = [...greenBranchChecks(), { id: 950, name: 'verify', status: 'in_progress', conclusion: null }]
   const env = await makeMivoEnv({ world })
@@ -213,20 +277,19 @@ test('#64 SC3 换原因或恢复后重新计时，超过 30 分钟后再次提�
   const first = await runTick({ ...env, now: T0 + 31 * MIN })
   assert.deepEqual(types(first.events), [PAUSE_REMINDER_TYPE])
 
-  // 换原因：重新计时（20m 不发，31m 发新原因）
+  // 换检查明细要通知，但同一提交不重复提醒
   const tChange = T0 + 40 * MIN
   world.branchChecks[MIVO_MAIN] = [...greenBranchChecks(), { id: 951, name: 'lint', status: 'queued', conclusion: null }]
   const changed = await runTick({ ...env, now: tChange })
   assert.deepEqual(types(changed.events), ['lane_paused'])
-  assert.equal(lane(env).pausedSince, new Date(tChange).toISOString())
-  assert.equal(lane(env).pauseReminded, undefined)
+  assert.equal(lane(env).pausedSince, new Date(T0).toISOString())
+  assert.equal(lane(env).pauseReminded, true)
   assert.deepEqual(types((await runTick({ ...env, now: tChange + 20 * MIN })).events), [])
   const second = await runTick({ ...env, now: tChange + 31 * MIN })
-  assert.deepEqual(types(second.events), [PAUSE_REMINDER_TYPE])
-  assert.equal(second.events[0].reason, 'main_checks_not_green: aaaaaaaa lint=queued')
-  assert.equal(second.events[0].since, new Date(tChange).toISOString())
+  assert.deepEqual(types(second.events), [])
+  assert.equal(lane(env).paused, 'main_checks_not_green: aaaaaaaa lint=queued')
 
-  // 恢复后再以同一原因暂停：重新计时
+  // 恢复后再以同一提交暂停：重新计时
   const tResume = tChange + 40 * MIN
   world.branchChecks[MIVO_MAIN] = greenBranchChecks()
   const resumed = await runTick({ ...env, now: tResume })
@@ -306,6 +369,7 @@ test('#64 SC4 toEventLines 透传 lane_pause_reminder 的 since、prs 与 notify
   for (const piece of [MIVO, 'main_checks_not_green: 840a527b verify=in_progress', '2026-12-07T06:19:00.000Z', '#3146、#3147']) {
     assert.ok(text.includes(piece), `飞书正文缺少：${piece}`)
   }
+  assert.match(text, /同一提交暂停超过 30 分钟仅提醒一次/)
   assert.ok(toPauseReminderText({ ...ev, prs: [] }).includes('等待中的 PR：无'))
 })
 

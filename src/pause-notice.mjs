@@ -1,5 +1,5 @@
-// 车道暂停超时提醒（#64）：同一车道因同一原因暂停超过 30 分钟发一次 lane_pause_reminder，
-// 换原因或恢复后重新计时。复用两条已有通知通道：
+// 车道暂停超时提醒（#64）：同一车道因同一提交暂停超过 30 分钟发一次 lane_pause_reminder，
+// 换提交或恢复后重新计时。复用两条已有通知通道：
 // 1. 飞书「Mivo」机器人私聊（与 main_ci_red 同一条）：由巡检脚本直接发给用户（feishu.to_email）；
 // 2. 合并伙伴会话 + send_to_session（与 merged 通知 lead 同一条）：事件附上按 requests/*.json 解析去重后的 notifySessions，
 //    伙伴按 docs/operations.md 通知用户并给队列里带 notify_session 的 lead 会话发提醒。
