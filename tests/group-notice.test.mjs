@@ -414,7 +414,7 @@ test('脚本入口：sessions.dispatch 失败时 main_ci_red 与暂停超时立�
     assert.equal(r1.summary, null)
     const texts = sendsOf(calls)
     assert.ok(texts.some((t) => t.includes('Mivo CI 变红：main') && t.includes('Cindy 群播报派发失败，改走飞书兜底')))
-    assert.ok(texts.some((t) => t.includes('合并车道暂停超时') && t.includes('Cindy 群播报派发失败，改走飞书兜底')))
+    assert.ok(texts.some((t) => t.includes('合并车道暂停超时') && t.includes('同一提交暂停超过 30 分钟仅提醒一次；Cindy 群播报派发失败，改走飞书兜底')))
     assert.ok(texts.some((t) => t.includes('Mivo CI 变红：integration/x')))
     const hb1 = JSON.parse(readFileSync(join(stateDir, 'heartbeat.json'), 'utf8'))
     assert.equal(hb1.lastResult, 'error')

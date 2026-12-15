@@ -502,7 +502,7 @@ async function main() {
               red: missedRed,
               reminders: missedReminders,
               redFooter: '（Cindy 群播报派发失败，改走飞书兜底；合并伙伴自动通知，在这里回复没人收得到）',
-              pauseFooter: '（同一原因暂停超过 30 分钟仅提醒一次；Cindy 群播报派发失败，改走飞书兜底）',
+              pauseFooter: '（同一提交暂停超过 30 分钟仅提醒一次；Cindy 群播报派发失败，改走飞书兜底）',
               onDelivered,
             })
           } catch {
