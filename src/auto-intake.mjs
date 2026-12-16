@@ -20,6 +20,8 @@ export const COLLEAGUE_INTAKE_TEXT = '2026-11-10 用户定：同事 huangkexin-c
 // 合并顺序补写宽限（#84）：同一 PR、同一 head 首次因合并顺序未写好被拦起，默认满 15 分钟才发拒单事件
 export const DEFAULT_ORDER_LINE_GRACE_MINUTES = 15
 const ORDER_GRACE_CODES = new Set(['merge_order_invalid', 'merge_order_head_missing', 'merge_order_head_mismatch'])
+const LEGACY_MISSING_TASK_REASON = 'PR 正文首行缺少有效的「任务 issue：」引用'
+const CURRENT_MISSING_TASK_REASON = 'PR 正文缺少有效的「任务 issue：」引用'
 // 接单记录的授权说明按作者选：本人按正文顺序、同事、bot 各一句
 const toIntakeText = (login, needsOrder) => {
   if (needsOrder) return ORDER_INTAKE_TEXT
@@ -133,7 +135,10 @@ function parseOrderNotice(entry) {
   if (typeof entry === 'string') {
     const sep = entry.indexOf('|')
     const head = sep === -1 ? '' : entry.slice(0, sep)
-    return { head, firstSeenAt: null, notified: entry }
+    const notified = entry.endsWith(`|${LEGACY_MISSING_TASK_REASON}`)
+      ? `${entry.slice(0, -LEGACY_MISSING_TASK_REASON.length)}${CURRENT_MISSING_TASK_REASON}`
+      : entry
+    return { head, firstSeenAt: null, notified }
   }
   if (entry && typeof entry === 'object' && typeof entry.head === 'string') {
     const firstSeenAt = typeof entry.firstSeenAt === 'string' && !Number.isNaN(Date.parse(entry.firstSeenAt))

@@ -641,6 +641,14 @@ test('#84 SC4 laneState.orderNotices 为旧字符串格式时：同一 head 同�
   assert.deepEqual(mergeOrderEvents((await tick(env2, T0)).events), [])
   assert.deepEqual(mergeOrderEvents((await tick(env2, T0 + 20 * MIN)).events), [])
   assert.equal(item(env2, 1), undefined)
+
+  // 旧格式 3：升级前缺任务 issue 的旧文案（首行 → 正文）不重复发 merge_order_evidence_unavailable
+  const world3 = paused({ prs: { 1: orderPr(`合并顺序：无（自检 ${MIVO_HEAD}）`) } })
+  const env3 = await makeMivoEnv({ world: world3, autoIntake: ORDER_HEAD_RULE })
+  env3.store.saveLanes({ [MIVO]: { orderNotices: { 1: `${MIVO_HEAD}|merge_order_evidence_unavailable|PR 正文首行缺少有效的「任务 issue：」引用` } } })
+  assert.deepEqual(mergeOrderEvents((await tick(env3, T0)).events), [])
+  assert.deepEqual(mergeOrderEvents((await tick(env3, T0 + 20 * MIN)).events), [])
+  assert.equal(item(env3, 1), undefined)
 })
 
 test('#84 不做项：merge_order_evidence_unavailable 不走宽限，首轮立即发；可配置 order_line_grace_minutes 覆盖默认时长', async () => {
