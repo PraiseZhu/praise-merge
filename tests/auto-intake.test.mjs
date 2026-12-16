@@ -524,3 +524,136 @@ test('#70 SC1 merge_blocked 换到新 head B 时标签尚未就绪：本轮不�
   assert.equal(item(env).status, 'merged')
   assert.deepEqual(directMerges(env).map((c) => c.body.sha), [NEW_HEAD])
 })
+
+// #84 合并顺序补写宽限与旧状态兼容 ------------------------------------------------------------------
+const ME = 'PraiseZhu'
+const ORDER_HEAD_RULE = { authors: [ME], label: LABEL, base: 'main', label_actors: ACTORS, order_line_authors: [ME], order_line_head: true }
+const MIN = 60_000
+const T0 = Date.UTC(2026, 11, 16, 10, 0, 0)
+const orderPr = (body, patch = {}) => ({
+  user: { login: ME },
+  body,
+  ...patch,
+})
+const verdictComment = (prNumber, head) => ({
+  id: 1,
+  user: { login: ME },
+  body: `批准执行通过\n\n<!-- approve-exec:event v1 ${JSON.stringify({ type: 'verdict_pass', ref: `${MIVO}#1`, pr: prNumber, head })} -->`,
+})
+const mergeOrderEvents = (events) => events.filter((e) => e.type.startsWith('merge_order_'))
+
+test('#84 policy：order_line_grace_minutes 可选覆写，非法值报错', () => {
+  const load = (extra) => toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: { ...ORDER_HEAD_RULE, ...extra } } } })
+  assert.equal(load({}).repos[MIVO].autoIntake.orderLineGraceMinutes, undefined)
+  assert.equal(load({ order_line_grace_minutes: 0 }).repos[MIVO].autoIntake.orderLineGraceMinutes, 0)
+  assert.equal(load({ order_line_grace_minutes: 5 }).repos[MIVO].autoIntake.orderLineGraceMinutes, 5)
+  for (const bad of [-1, '15', null, NaN, Infinity, true]) {
+    assert.throws(() => load({ order_line_grace_minutes: bad }), /order_line_grace_minutes 应为非负数字/)
+  }
+})
+
+test('#84 SC1 PR 带接单标签、正文缺自检：t=0 和 t=14 分钟不接单也不发事件；t=15 分钟发一次 merge_order_head_missing；t=20 分钟不再发', async () => {
+  const world = paused({ prs: { 1: orderPr(`任务 issue：${MIVO}#1\n合并顺序：无`) } })
+  const env = await makeMivoEnv({ world, autoIntake: ORDER_HEAD_RULE })
+
+  const r0 = await tick(env, T0)
+  assert.equal(item(env, 1), undefined)
+  assert.deepEqual(mergeOrderEvents(r0.events), [])
+
+  const r14 = await tick(env, T0 + 14 * MIN)
+  assert.equal(item(env, 1), undefined)
+  assert.deepEqual(mergeOrderEvents(r14.events), [])
+
+  const r15 = await tick(env, T0 + 15 * MIN)
+  assert.equal(item(env, 1), undefined)
+  assert.deepEqual(mergeOrderEvents(r15.events).map((e) => e.type), ['merge_order_head_missing'])
+
+  const r20 = await tick(env, T0 + 20 * MIN)
+  assert.equal(item(env, 1), undefined)
+  assert.deepEqual(mergeOrderEvents(r20.events), [])
+})
+
+test('#84 SC2 同一 PR 在 t=1 分钟补上正确自检：下一轮照常接单入队，全程没有 merge_order_* 事件', async () => {
+  const world = paused({ prs: { 1: orderPr(`任务 issue：${MIVO}#1\n合并顺序：无`) } })
+  world.prs[1].comments = [verdictComment(1, MIVO_HEAD)]
+  const env = await makeMivoEnv({ world, autoIntake: ORDER_HEAD_RULE })
+
+  const r0 = await tick(env, T0)
+  assert.equal(item(env, 1), undefined)
+  assert.deepEqual(mergeOrderEvents(r0.events), [])
+
+  env.world.prs[1].rest.body = `任务 issue：${MIVO}#1\n合并顺序：无（自检 ${MIVO_HEAD}）`
+  const r1 = await tick(env, T0 + 1 * MIN)
+  assert.deepEqual(mergeOrderEvents(r1.events), [])
+  assert.equal(r1.events.filter((e) => e.type === 'auto_intake').length, 1)
+  assert.equal(item(env, 1).status, 'queued')
+  assert.equal(env.store.loadLanes()[MIVO]?.orderNotices, undefined)
+})
+
+test('#84 SC3 同一 head 上原因变化不重置计时，满 15 分钟按当时原因发一次；head 变了才重新计时', async () => {
+  const world = paused({ prs: { 1: orderPr(`任务 issue：${MIVO}#1`) } })
+  const env = await makeMivoEnv({ world, autoIntake: ORDER_HEAD_RULE })
+
+  // t=0 缺「合并顺序：」行（merge_order_invalid）
+  const r0 = await tick(env, T0)
+  assert.deepEqual(mergeOrderEvents(r0.events), [])
+
+  // t=5 分钟补了「合并顺序：无」但仍缺自检（merge_order_head_missing）：计时不重置
+  env.world.prs[1].rest.body = `任务 issue：${MIVO}#1\n合并顺序：无`
+  const r5 = await tick(env, T0 + 5 * MIN)
+  assert.deepEqual(mergeOrderEvents(r5.events), [])
+
+  // t=14 分钟仍未满 15 分钟
+  const r14 = await tick(env, T0 + 14 * MIN)
+  assert.deepEqual(mergeOrderEvents(r14.events), [])
+
+  // t=15 分钟从第一次被拦起满 15 分钟：按当时原因发一次 merge_order_head_missing
+  const r15 = await tick(env, T0 + 15 * MIN)
+  assert.deepEqual(mergeOrderEvents(r15.events).map((e) => e.type), ['merge_order_head_missing'])
+
+  // t=20 分钟同一 head 同一原因不再发
+  const r20 = await tick(env, T0 + 20 * MIN)
+  assert.deepEqual(mergeOrderEvents(r20.events), [])
+
+  // t=20 分钟换新 head，正文自检还是旧 head（merge_order_head_mismatch）：重新计时
+  env.world.prs[1].rest.head = { sha: NEW_HEAD }
+  env.world.prs[1].rest.body = `任务 issue：${MIVO}#1\n合并顺序：无（自检 ${MIVO_HEAD}）`
+  const h0 = await tick(env, T0 + 20 * MIN)
+  assert.deepEqual(mergeOrderEvents(h0.events), [])
+  const h14 = await tick(env, T0 + 34 * MIN)
+  assert.deepEqual(mergeOrderEvents(h14.events), [])
+  const h15 = await tick(env, T0 + 35 * MIN)
+  assert.deepEqual(mergeOrderEvents(h15.events).map((e) => e.type), ['merge_order_head_mismatch'])
+})
+
+test('#84 SC4 laneState.orderNotices 为旧字符串格式时：同一 head 同一原因不再发事件，也不报错', async () => {
+  // 旧格式 1：merge_order_invalid（head|reason）
+  const world1 = paused({ prs: { 1: orderPr(`任务 issue：${MIVO}#1`) } })
+  const env1 = await makeMivoEnv({ world: world1, autoIntake: ORDER_HEAD_RULE })
+  env1.store.saveLanes({ [MIVO]: { orderNotices: { 1: `${MIVO_HEAD}|PR 正文缺少「合并顺序：」一行` } } })
+  assert.deepEqual(mergeOrderEvents((await tick(env1, T0)).events), [])
+  assert.deepEqual(mergeOrderEvents((await tick(env1, T0 + 20 * MIN)).events), [])
+
+  // 旧格式 2：merge_order_head_missing（head|code|reason）
+  const world2 = paused({ prs: { 1: orderPr(`任务 issue：${MIVO}#1\n合并顺序：无`) } })
+  const env2 = await makeMivoEnv({ world: world2, autoIntake: ORDER_HEAD_RULE })
+  env2.store.saveLanes({ [MIVO]: { orderNotices: { 1: `${MIVO_HEAD}|merge_order_head_missing|「合并顺序」缺少「自检 <40 位 sha>」` } } })
+  assert.deepEqual(mergeOrderEvents((await tick(env2, T0)).events), [])
+  assert.deepEqual(mergeOrderEvents((await tick(env2, T0 + 20 * MIN)).events), [])
+  assert.equal(item(env2, 1), undefined)
+})
+
+test('#84 不做项：merge_order_evidence_unavailable 不走宽限，首轮立即发；可配置 order_line_grace_minutes 覆盖默认时长', async () => {
+  // merge_order_evidence_unavailable 立即发事件，下一轮同一原因不重发
+  const worldEv = paused({ prs: { 1: orderPr(`任务 issue：${MIVO}#1\n合并顺序：无（自检 ${MIVO_HEAD}）`) } })
+  const envEv = await makeMivoEnv({ world: worldEv, autoIntake: ORDER_HEAD_RULE })
+  assert.deepEqual(mergeOrderEvents((await tick(envEv, T0)).events).map((e) => e.type), ['merge_order_evidence_unavailable'])
+  assert.deepEqual(mergeOrderEvents((await tick(envEv, T0 + 1 * MIN)).events), [])
+
+  // 自定义宽限 5 分钟：t=4 分钟不发，t=5 分钟发一次
+  const worldCustom = paused({ prs: { 1: orderPr(`任务 issue：${MIVO}#1\n合并顺序：无`) } })
+  const envCustom = await makeMivoEnv({ world: worldCustom, autoIntake: { ...ORDER_HEAD_RULE, order_line_grace_minutes: 5 } })
+  assert.deepEqual(mergeOrderEvents((await tick(envCustom, T0)).events), [])
+  assert.deepEqual(mergeOrderEvents((await tick(envCustom, T0 + 4 * MIN)).events), [])
+  assert.deepEqual(mergeOrderEvents((await tick(envCustom, T0 + 5 * MIN)).events).map((e) => e.type), ['merge_order_head_missing'])
+})

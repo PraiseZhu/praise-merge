@@ -8,7 +8,8 @@ const LINE_RE = /^\s*(?:[-*]\s*)?合并顺序\s*[：:]\s*(.*?)\s*$/
 const REF_RE = /(?:([\w.-]+\/[\w.-]+))?#(\d+)/g
 const NONE_RE = /^(无|无依赖|none)(?:[\s，,。.（(].*)?$/i
 const SELF_CHECK_RE = /^(.*?)\s*[（(]\s*自检\s+([0-9a-f]{40})\s*[）)]\s*$/i
-const TASK_ISSUE_RE = /^任务 issue\s*[：:]\s*([\w.-]+\/[\w.-]+)#(\d+)\s*$/
+const TASK_ISSUE_LINE_RE = /^\s*(?:[-*]\s*)?任务 issue\s*[：:]\s*(.*?)\s*$/
+const TASK_ISSUE_REF_RE = /^([\w.-]+\/[\w.-]+)#(\d+)$/
 const EVENT_MARK_RE = /<!-- approve-exec:event v1 (\{.*?\}) -->/s
 const HEAD_EVENT_TYPES = new Set(['verdict_pass', 'prereview'])
 
@@ -33,10 +34,20 @@ export function toMergeOrder(body, repo, number) {
   return { ok: true, after: [...new Set(refs)], ...(selfCheckHead ? { selfCheckHead } : {}) }
 }
 
+// 整篇正文按行找「任务 issue：owner/repo#号」（规则同「合并顺序：」，忽略 HTML 注释）：
+// 唯一或同值多行时取用，缺失、格式无效或多行指向不同 issue 时返回 null。
 export function toTaskIssueRef(body) {
-  const firstLine = String(body ?? '').split(/\r?\n/, 1)[0].trim()
-  const match = firstLine.match(TASK_ISSUE_RE)
-  return match ? { repo: match[1].toLowerCase(), number: Number(match[2]) } : null
+  const lines = stripComments(body).split(/\r?\n/).map((l) => l.match(TASK_ISSUE_LINE_RE)).filter(Boolean)
+  if (lines.length === 0) return null
+  const refs = []
+  for (const line of lines) {
+    const match = line[1].match(TASK_ISSUE_REF_RE)
+    if (!match) return null
+    refs.push({ repo: match[1].toLowerCase(), number: Number(match[2]) })
+  }
+  const first = refs[0]
+  if (refs.some((ref) => ref.repo !== first.repo || ref.number !== first.number)) return null
+  return first
 }
 
 async function readIssueComments(client, repo, number) {
@@ -60,7 +71,7 @@ export async function toOrderLineHeadVerdict({ body, repo, number, head, author,
     return { ok: false, code: 'merge_order_head_mismatch', reason: `「合并顺序」自检 head ${order.selfCheckHead.slice(0, 8)} 与当前 head ${String(head ?? '').slice(0, 8)} 不一致` }
   }
   const task = toTaskIssueRef(body)
-  if (!task) return { ok: false, code: 'merge_order_evidence_unavailable', reason: 'PR 正文首行缺少有效的「任务 issue：」引用' }
+  if (!task) return { ok: false, code: 'merge_order_evidence_unavailable', reason: 'PR 正文缺少有效的「任务 issue：」引用' }
   let comments
   try {
     comments = await readIssueComments(clientFor(task.repo), task.repo, task.number)

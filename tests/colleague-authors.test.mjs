@@ -17,7 +17,7 @@ const ACTORS = ['praisebuild[bot]', ME]
 // 现行运行配置的写法：本人要正文「合并顺序」，bot 和同事不要
 const RULE = { authors: [BOT, ME, ...COLLEAGUES], label: LABEL, base: 'main', label_actors: ACTORS, order_line_authors: [ME] }
 const MIVO_ENTRY = { lane: 'mivo', required_checks: MIVO_CHECKS, checks_integration_id: 15368 }
-const tick = (env) => runTick({ ...env, now: Date.now() })
+const tick = (env, now = Date.now()) => runTick({ ...env, now })
 const item = (env, n = 1) => env.store.loadQueue().items.find((it) => it.number === n)
 const directMerges = (env) => env.fake.calls.filter((c) => /\/pulls\/\d+\/merge$/.test(c.path))
 const request = (repo, number, head = MIVO_HEAD) => ({ schema: SCHEMA, session_id: 's1', authorized_at: new Date().toISOString(), authorization_text: '合并', prs: [{ repo, number, head_sha_at_auth: head }] })
@@ -65,10 +65,13 @@ test('#44 SC1 Mivo 车道：名单外的作者照旧拒收和不合，原因带�
 test('#44 SC3 自动接单：同事 PR 不要求正文「合并顺序」，授权说明写同事；本人 PR 没写顺序照旧不接', async () => {
   // main 没有 CI run：车道暂停，只看接单
   const env = await makeMivoEnv({ world: worldWithAuthors([...COLLEAGUES, ME, BOT], { mainRuns: {} }), autoIntake: RULE })
-  const { events } = await tick(env)
+  const t0 = Date.UTC(2026, 11, 16, 10, 0, 0)
+  const first = await tick(env, t0)
   const texts = Object.fromEntries(env.store.loadQueue().items.map((it) => [it.number, it.authorizationText]))
   assert.deepEqual(texts, { 1: COLLEAGUE_INTAKE_TEXT, 2: COLLEAGUE_INTAKE_TEXT, 3: COLLEAGUE_INTAKE_TEXT, 5: AUTO_INTAKE_TEXT })
-  assert.ok(events.some((e) => e.type === 'merge_order_invalid' && e.pr === 4), '本人 PR 没写合并顺序照旧报 merge_order_invalid')
+  assert.equal(first.events.filter((e) => e.type === 'merge_order_invalid').length, 0, '宽限期内暂不发 merge_order_invalid')
+  const { events } = await tick(env, t0 + 15 * 60_000)
+  assert.ok(events.some((e) => e.type === 'merge_order_invalid' && e.pr === 4), '满宽限后本人 PR 没写合并顺序照旧报 merge_order_invalid')
   assert.notEqual(COLLEAGUE_INTAKE_TEXT, ORDER_INTAKE_TEXT)
   // 文案写死比对：只引用常量的话，文案漏掉某位同事也会通过（PR #47 GPT 单审）
   assert.equal(COLLEAGUE_INTAKE_TEXT, '2026-11-10 用户定：同事 huangkexin-commits、shaoshenze-rgb、zhanxinyi-lab 的 Mivo PR 满足标准自动合')

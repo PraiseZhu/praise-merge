@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { runTick } from '../src/tick.mjs'
 import { toPolicy } from '../src/policy.mjs'
 import { toEventLines } from '../src/events.mjs'
-import { toMergeOrder } from '../src/merge-order.mjs'
+import { toMergeOrder, toTaskIssueRef } from '../src/merge-order.mjs'
 import { ORDER_INTAKE_TEXT } from '../src/auto-intake.mjs'
 import { makeMivoEnv, makeMivoWorld, labeledEvent, MIVO, MIVO_CHECKS, MIVO_HEAD } from './helpers/fake-mivo.mjs'
 
@@ -14,8 +14,10 @@ const LABEL = 'review:merge-ready'
 const RULE = { authors: [BOT, ME], label: LABEL, base: 'main', label_actors: ['praisebuild[bot]', ME], order_line_authors: [ME] }
 const HEAD_RULE = { ...RULE, order_line_head: true }
 const EVIDENCE_BOT = 'praisebuild[bot]'
+const MIN = 60_000
+const T0 = Date.UTC(2026, 11, 16, 10, 0, 0)
 const id = (n, repo = MIVO) => `${repo}#${n}`
-const tick = (env) => runTick({ ...env, now: Date.now() })
+const tick = (env, now = Date.now()) => runTick({ ...env, now })
 const item = (env, n) => env.store.loadQueue().items.find((it) => it.number === n)
 const merges = (env) => env.fake.calls.filter((c) => /\/pulls\/\d+\/merge$/.test(c.path)).map((c) => Number(c.path.match(/pulls\/(\d+)/)[1]))
 const typed = (events, type) => events.filter((e) => e.type === type)
@@ -93,13 +95,18 @@ test('#78 开关打开时要求当前 head 的判定记录', async () => {
   const body = (suffix) => `任务 issue：${MIVO}#1\n合并顺序：无${suffix}`
   const missing = await env({ 1: pr(1, body('')) }, { })
   missing.policy = toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: HEAD_RULE } } })
-  const missingResult = await tick(missing)
+  const missingEarly = await tick(missing, T0)
+  assert.equal(item(missing, 1), undefined)
+  assert.equal(typed(missingEarly.events, 'merge_order_head_missing').length, 0)
+  const missingResult = await tick(missing, T0 + 15 * MIN)
   assert.equal(item(missing, 1), undefined)
   assert.equal(typed(missingResult.events, 'merge_order_head_missing').length, 1)
 
   const mismatch = await env({ 1: pr(1, body(`（自检 ${'e'.repeat(40)}）`)) })
   mismatch.policy = toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: HEAD_RULE } } })
-  const mismatchResult = await tick(mismatch)
+  const mismatchEarly = await tick(mismatch, T0)
+  assert.equal(typed(mismatchEarly.events, 'merge_order_head_mismatch').length, 0)
+  const mismatchResult = await tick(mismatch, T0 + 15 * MIN)
   assert.equal(typed(mismatchResult.events, 'merge_order_head_mismatch').length, 1)
 
   const noEvidenceWorld = world({ 1: pr(1, body(`（自检 ${MIVO_HEAD}）`)) })
@@ -151,26 +158,32 @@ test('#78 order_line_evidence_authors 名单里的账号写的判定记录 → �
   assert.equal(typed(other.result.events, 'merge_order_evidence_unavailable').length, 1)
 })
 
-test('#38 SC3 本人 PR 没写合并顺序 → 不接单，发一次 merge_order_invalid（叫醒），下一轮同一原因不再发；补好后接单', async () => {
+test('#38 SC3 本人 PR 没写合并顺序 → 不接单，满宽限发一次 merge_order_invalid（叫醒），下一轮同一原因不再发；补好后接单', async () => {
   const e = await env({ 1: pr(1, '任务 issue：x/y#1') })
-  const first = await tick(e)
+  const early = await tick(e, T0)
+  assert.equal(item(e, 1), undefined)
+  assert.equal(typed(early.events, 'merge_order_invalid').length, 0)
+  const first = await tick(e, T0 + 15 * MIN)
   assert.equal(item(e, 1), undefined)
   assert.equal(typed(first.events, 'merge_order_invalid').length, 1)
   assert.equal(toEventLines(first.events).filter((l) => l.includes('merge_order_invalid')).length, 1)
-  const second = await tick(e)
+  const second = await tick(e, T0 + 20 * MIN)
   assert.equal(typed(second.events, 'merge_order_invalid').length, 0)
   e.world.prs[1].rest.body = '合并顺序：无'
-  await tick(e)
+  await tick(e, T0 + 21 * MIN)
   assert.equal(item(e, 1).status, 'merged')
 })
 
-test('#38 SC3 head 变了原因相同也再报一次；bot PR 不要求合并顺序行', async () => {
+test('#38 SC3 head 变了重新计时满宽限再报一次；bot PR 不要求合并顺序行', async () => {
   const e = await env({ 1: pr(1, ''), 2: pr(2, '', { user: { login: BOT } }) })
-  const first = await tick(e)
-  assert.deepEqual(typed(first.events, 'merge_order_invalid').map((ev) => ev.pr), [1])
+  await tick(e, T0)
   assert.equal(item(e, 2).status, 'merged')
+  const first = await tick(e, T0 + 15 * MIN)
+  assert.deepEqual(typed(first.events, 'merge_order_invalid').map((ev) => ev.pr), [1])
   e.world.prs[1].rest.head = { sha: 'e'.repeat(40) }
-  const again = await tick(e)
+  const afterChange = await tick(e, T0 + 16 * MIN)
+  assert.deepEqual(typed(afterChange.events, 'merge_order_invalid'), [])
+  const again = await tick(e, T0 + 31 * MIN)
   assert.deepEqual(typed(again.events, 'merge_order_invalid').map((ev) => ev.pr), [1])
 })
 
@@ -248,11 +261,14 @@ test('#38 SC5 门禁不放松：标签不是审查机挂的不接；检查没过
 // SC6 ---------------------------------------------------------------------------------------------
 test('#38 SC6 影子模式：照常接单和判断顺序，写请求 0', async () => {
   const e = await env({ 1: pr(1, '合并顺序：无'), 2: pr(2, '') }, { shadow: true })
-  const res = await tick(e)
+  const res = await tick(e, T0)
   assert.equal(e.fake.writes().length, 0)
   assert.ok(res.events.some((ev) => ev.type === 'would_auto_intake' && ev.pr === 1))
   assert.ok(res.events.some((ev) => ev.type === 'would_merge' && ev.pr === 1))
-  assert.equal(typed(res.events, 'merge_order_invalid').length, 1)
+  assert.equal(typed(res.events, 'merge_order_invalid').length, 0)
+  const afterGrace = await tick(e, T0 + 15 * MIN)
+  assert.equal(e.fake.writes().length, 0)
+  assert.equal(typed(afterGrace.events, 'merge_order_invalid').length, 1)
 })
 
 // 审查 P2 -----------------------------------------------------------------------------------------
@@ -303,4 +319,57 @@ test('#38 审查 r3 P2 连续两次换 head 重接单，用户指定的依赖仍
       assert.deepEqual(item(e, 1).pinnedAfter, [id(2)], `${author} pinnedAfter 一直带着`)
     }
   }
+})
+
+// #84 SC7 & SC8：任务 issue 行全文按行查找 ---------------------------------------------------------
+test('#84 SC7 「任务 issue：」在第 2 行（如第 1 行是变更范围）或第 1 行都能识别，并完成自检核对', async () => {
+  assert.deepEqual(
+    toTaskIssueRef('变更范围：canvas\n任务 issue：Owner/Repo#12\n合并顺序：无'),
+    { repo: 'owner/repo', number: 12 },
+  )
+  assert.deepEqual(
+    toTaskIssueRef('任务 issue：owner/repo#12\n合并顺序：无'),
+    { repo: 'owner/repo', number: 12 },
+  )
+  assert.deepEqual(
+    toTaskIssueRef('<!-- 任务 issue：other/repo#99 -->\n变更范围：canvas\n- 任务 issue: owner/repo#12'),
+    { repo: 'owner/repo', number: 12 },
+    '忽略 HTML 注释，支持列表前缀与半角冒号',
+  )
+
+  const body = `变更范围：canvas\n任务 issue：${MIVO}#1\n合并顺序：无（自检 ${MIVO_HEAD}）`
+  const w = world({ 1: { ...pr(1, body), comments: [markedEvent('verdict_pass', 1, MIVO_HEAD)] } })
+  const e = await env(w.prs)
+  e.policy = toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: HEAD_RULE } } })
+  await tick(e, T0)
+  assert.equal(item(e, 1).status, 'merged')
+})
+
+test('#84 SC8 两行「任务 issue：」指向不同 issue 返回空并判缺少引用；指向同一 issue 时照常取用', async () => {
+  assert.equal(toTaskIssueRef('任务 issue：owner/repo#12\n任务 issue：owner/repo#13'), null)
+  assert.equal(toTaskIssueRef('任务 issue：owner/repo#12\n任务 issue：other/repo#12'), null)
+  assert.equal(toTaskIssueRef('任务 issue：owner/repo#12\n任务 issue：无'), null)
+  assert.deepEqual(
+    toTaskIssueRef('变更范围：canvas\n任务 issue：Owner/Repo#12\n正文其他段落\n任务 issue：owner/repo#12'),
+    { repo: 'owner/repo', number: 12 },
+  )
+
+  // 不同 issue：自检核对按缺少任务 issue 引用拒绝
+  const conflictBody = `变更范围：canvas\n任务 issue：${MIVO}#1\n任务 issue：${MIVO}#2\n合并顺序：无（自检 ${MIVO_HEAD}）`
+  const conflictWorld = world({ 1: { ...pr(1, conflictBody), comments: [markedEvent('verdict_pass', 1, MIVO_HEAD)] } })
+  const conflictEnv = await env(conflictWorld.prs)
+  conflictEnv.policy = toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: HEAD_RULE } } })
+  const conflictRes = await tick(conflictEnv, T0)
+  assert.equal(item(conflictEnv, 1), undefined)
+  const ev = typed(conflictRes.events, 'merge_order_evidence_unavailable')
+  assert.equal(ev.length, 1)
+  assert.match(ev[0].reason, /缺少有效的「任务 issue：」引用/)
+
+  // 同一 issue 两行：照常取用并合入
+  const dupSameBody = `变更范围：canvas\n任务 issue：${MIVO}#1\n任务 issue：${MIVO.toUpperCase()}#1\n合并顺序：无（自检 ${MIVO_HEAD}）`
+  const dupSameWorld = world({ 1: { ...pr(1, dupSameBody), comments: [markedEvent('verdict_pass', 1, MIVO_HEAD)] } })
+  const dupSameEnv = await env(dupSameWorld.prs)
+  dupSameEnv.policy = toPolicy({ repos: { [MIVO]: { lane: 'mivo', required_checks: MIVO_CHECKS, auto_intake: HEAD_RULE } } })
+  await tick(dupSameEnv, T0)
+  assert.equal(item(dupSameEnv, 1).status, 'merged')
 })

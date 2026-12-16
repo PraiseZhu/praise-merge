@@ -17,6 +17,9 @@ export const AUTO_INTAKE_SESSION = 'auto-intake'
 export const AUTO_INTAKE_TEXT = '2026-11-08 用户定：praise-qa bot 的 Mivo PR 满足标准自动合'
 export const ORDER_INTAKE_TEXT = '2026-11-08 用户定：本人 Mivo PR 按正文「合并顺序」自动合'
 export const COLLEAGUE_INTAKE_TEXT = '2026-11-10 用户定：同事 huangkexin-commits、shaoshenze-rgb、zhanxinyi-lab 的 Mivo PR 满足标准自动合'
+// 合并顺序补写宽限（#84）：同一 PR、同一 head 首次因合并顺序未写好被拦起，默认满 15 分钟才发拒单事件
+export const DEFAULT_ORDER_LINE_GRACE_MINUTES = 15
+const ORDER_GRACE_CODES = new Set(['merge_order_invalid', 'merge_order_head_missing', 'merge_order_head_mismatch'])
 // 接单记录的授权说明按作者选：本人按正文顺序、同事、bot 各一句
 const toIntakeText = (login, needsOrder) => {
   if (needsOrder) return ORDER_INTAKE_TEXT
@@ -125,6 +128,41 @@ function pinnedAfter(prev) {
   return [...(prev.pinnedAfter ?? [])]
 }
 
+// 解析 laneState.orderNotices 的单条记录，兼容升级前的字符串格式（head|原因 或 head|code|原因）
+function parseOrderNotice(entry) {
+  if (typeof entry === 'string') {
+    const sep = entry.indexOf('|')
+    const head = sep === -1 ? '' : entry.slice(0, sep)
+    return { head, firstSeenAt: null, notified: entry }
+  }
+  if (entry && typeof entry === 'object' && typeof entry.head === 'string') {
+    const firstSeenAt = typeof entry.firstSeenAt === 'string' && !Number.isNaN(Date.parse(entry.firstSeenAt))
+      ? entry.firstSeenAt
+      : null
+    const notified = typeof entry.notified === 'string' ? entry.notified : null
+    return { head: entry.head, firstSeenAt, notified }
+  }
+  return null
+}
+
+// 同一 PR、同一 head 首次因合并顺序未写好被拦起，保留首次时间；
+// 宽限类事件（merge_order_invalid / merge_order_head_missing / merge_order_head_mismatch）满宽限时长才发，
+// merge_order_evidence_unavailable 立即发；同一 head 同一原因仍只发一次。
+function recordOrderNotice({ prevEntry, head, code, reason, notice, now, stamp, graceMs, events, repo, prNumber }) {
+  const prev = parseOrderNotice(prevEntry)
+  const sameHead = prev?.head === head
+  const firstSeenAt = sameHead && prev.firstSeenAt ? prev.firstSeenAt : stamp
+  let notified = sameHead ? prev.notified : null
+  const firstSeenMs = Date.parse(firstSeenAt)
+  const elapsed = Number.isFinite(firstSeenMs) ? now - firstSeenMs : graceMs
+  const readyToNotify = !ORDER_GRACE_CODES.has(code) || elapsed >= graceMs
+  if (notified !== notice && readyToNotify) {
+    events.push({ type: code, repo, pr: prNumber, reason })
+    notified = notice
+  }
+  return { head, firstSeenAt, ...(notified ? { notified } : {}) }
+}
+
 async function intakeRepo({ repo, rule, requireCurrentHead, queue, clientFor, shadow, now, events, openPrs, laneState }) {
   const client = clientFor(repo)
   let list
@@ -142,7 +180,8 @@ async function intakeRepo({ repo, rule, requireCurrentHead, queue, clientFor, sh
   if (list.length >= PER_PAGE) events.push({ type: 'auto_intake_page_full', repo, reason: `open PR 有 ${PER_PAGE} 个以上，只看了最近更新的 ${PER_PAGE} 个` })
   const errors = []
   const stamp = new Date(now).toISOString()
-  // 上一轮报过的「合并顺序无效」（PR 号 → head|原因）；本轮重新收集，列表里没出现的 PR 自然清掉
+  const graceMs = (rule.orderLineGraceMinutes ?? DEFAULT_ORDER_LINE_GRACE_MINUTES) * 60_000
+  // 上一轮记下的「合并顺序未就绪」（PR 号 → { head, firstSeenAt, notified? }，兼容旧字符串）；本轮重新收集，列表里没出现的 PR 自然清掉
   const orderNotices = laneState.orderNotices ?? {}
   const seenNotices = {}
   for (const pr of list) {
@@ -159,27 +198,51 @@ async function intakeRepo({ repo, rule, requireCurrentHead, queue, clientFor, sh
       ? await toMaintainerBypassVerdict({ facts, pr, repo })
       : await toLabelActorVerdict({ facts, label: rule.label, actors: rule.labelActors, currentPr: requireCurrentHead ? pr : undefined })
     if (!actor.ok) {
-      if (actor.readFailed) errors.push({ pr: pr.number, text: `#${pr.number} ${actor.reason}` })
-      else events.push({ type: 'auto_intake_skipped', repo, pr: pr.number, reason: actor.reason })
+      if (actor.readFailed) {
+        errors.push({ pr: pr.number, text: `#${pr.number} ${actor.reason}` })
+        if (orderNotices[pr.number]) seenNotices[pr.number] = orderNotices[pr.number]
+      } else {
+        events.push({ type: 'auto_intake_skipped', repo, pr: pr.number, reason: actor.reason })
+      }
       continue
     }
-    // 本人 PR：正文「合并顺序」无效就不接，同一 PR 同一 head 同一原因只报一次（记在车道状态里）
+    // 本人 PR：正文「合并顺序」无效就不接；宽限类原因同一 head 满宽限时长才发事件，同一 head 同一原因只报一次（记在车道状态里）
     const needsOrder = (rule.orderLineAuthors ?? []).includes(pr.user?.login)
     let order = null
     if (needsOrder) {
       order = toMergeOrder(pr.body, repo, pr.number)
       if (!order.ok) {
-        const notice = `${head}|${order.reason}`
-        if (orderNotices[pr.number] !== notice) events.push({ type: 'merge_order_invalid', repo, pr: pr.number, reason: order.reason })
-        seenNotices[pr.number] = notice
+        seenNotices[pr.number] = recordOrderNotice({
+          prevEntry: orderNotices[pr.number],
+          head,
+          code: 'merge_order_invalid',
+          reason: order.reason,
+          notice: `${head}|${order.reason}`,
+          now,
+          stamp,
+          graceMs,
+          events,
+          repo,
+          prNumber: pr.number,
+        })
         continue
       }
       if (rule.orderLineHead) {
         const headVerdict = await toOrderLineHeadVerdict({ body: pr.body, repo, number: pr.number, head, author: pr.user?.login, evidenceAuthors: rule.orderLineEvidenceAuthors, clientFor })
         if (!headVerdict.ok) {
-          const notice = `${head}|${headVerdict.code}|${headVerdict.reason}`
-          if (orderNotices[pr.number] !== notice) events.push({ type: headVerdict.code, repo, pr: pr.number, reason: headVerdict.reason })
-          seenNotices[pr.number] = notice
+          seenNotices[pr.number] = recordOrderNotice({
+            prevEntry: orderNotices[pr.number],
+            head,
+            code: headVerdict.code,
+            reason: headVerdict.reason,
+            notice: `${head}|${headVerdict.code}|${headVerdict.reason}`,
+            now,
+            stamp,
+            graceMs,
+            events,
+            repo,
+            prNumber: pr.number,
+          })
           continue
         }
       }
