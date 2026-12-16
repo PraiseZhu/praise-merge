@@ -145,7 +145,11 @@ function toAutoIntake(name, entry, mivoIntegration) {
   // 可选：写入判定记录的账号（如 praisebuild[bot]），配合 order_line_head 使用
   const evidenceAuthors = raw.order_line_evidence_authors ?? []
   if (!Array.isArray(evidenceAuthors) || evidenceAuthors.some((login) => typeof login !== 'string' || !login.trim())) throw new Error(`${name}.auto_intake.order_line_evidence_authors 应为数组，且每项是非空字符串`)
-  return { authors: [...raw.authors], label: raw.label, bases: [...bases], labelActors: [...actors], orderLineAuthors: [...orderLineAuthors], ...(orderLineHead ? { orderLineHead: true } : {}), ...(evidenceAuthors.length ? { orderLineEvidenceAuthors: [...evidenceAuthors] } : {}) }
+  const orderLineGraceMinutes = raw.order_line_grace_minutes
+  if (orderLineGraceMinutes !== undefined && (typeof orderLineGraceMinutes !== 'number' || !Number.isFinite(orderLineGraceMinutes) || orderLineGraceMinutes < 0)) {
+    throw new Error(`${name}.auto_intake.order_line_grace_minutes 应为非负数字`)
+  }
+  return { authors: [...raw.authors], label: raw.label, bases: [...bases], labelActors: [...actors], orderLineAuthors: [...orderLineAuthors], ...(orderLineHead ? { orderLineHead: true } : {}), ...(evidenceAuthors.length ? { orderLineEvidenceAuthors: [...evidenceAuthors] } : {}), ...(orderLineGraceMinutes !== undefined ? { orderLineGraceMinutes } : {}) }
 }
 
 // 通知配置（feishu、cindy_group）：strictNotify 为 false 时写坏按没配（null）处理，不抛错。
